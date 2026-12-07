@@ -1,0 +1,199 @@
+.intro {
+  padding-top: 40px;
+  padding-bottom: 24px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 24px;
+}
+.introText {
+  flex: 1 1 520px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.title {
+  font-size: clamp(36px, 4.5vw, 52px);
+  line-height: 1.05;
+}
+.lede {
+  margin: 0;
+  font-size: 16px;
+  line-height: 1.55;
+  max-width: 620px;
+}
+.apps {
+  flex: 0 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.appsRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.appBtn {
+  min-height: 44px;
+  padding: 0 16px;
+  border-radius: 12px;
+}
+
+/* Three columns: categories · menu · order */
+.layout {
+  padding-top: 8px;
+  padding-bottom: 72px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 32px;
+  align-items: flex-start;
+}
+
+.cats {
+  flex: 1 1 180px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  position: sticky;
+  top: 16px;
+}
+.cat {
+  min-height: 44px;
+  padding: 0 16px;
+  border-radius: 12px;
+  text-align: left;
+  font-weight: 600;
+  font-size: 15px;
+  cursor: pointer;
+  background: transparent;
+  color: var(--text);
+  border: 1px solid var(--border);
+}
+.cat:hover {
+  border-color: var(--accent);
+}
+.catOn,
+.catOn:hover {
+  background: var(--accent);
+  color: var(--bg);
+  border-color: var(--accent);
+}
+
+.menu {
+  flex: 999 1 460px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.menuHeading {
+  font-size: 26px;
+  margin-bottom: 4px;
+}
+
+.item {
+  display: flex;
+  gap: 16px;
+  align-items: center;
+  padding: 14px;
+  border-radius: 16px;
+  background: var(--surface);
+}
+.itemPhoto {
+  width: 88px;
+  height: 88px;
+  border-radius: 12px;
+  flex-shrink: 0;
+  font-size: 11px;
+}
+.itemInfo {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.itemName {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 700;
+  font-size: 16px;
+}
+.itemDesc {
+  font-size: 13px;
+  color: var(--text-3);
+}
+.itemPrice {
+  font-weight: 700;
+  font-size: 15px;
+  color: var(--accent);
+}
+.add {
+  padding: 0 20px;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.stepper {
+  display: flex;
+  align-items: center;
+  border: 1.5px solid var(--accent);
+  border-radius: 12px;
+  height: 44px;
+  flex-shrink: 0;
+}
+.stepper button {
+  width: 40px;
+  height: 42px;
+  border: 0;
+  background: none;
+  font-size: 20px;
+  cursor: pointer;
+}
+.stepper span {
+  min-width: 18px;
+  text-align: center;
+  font-weight: 700;
+}
+
+.summary {
+  flex: 1 1 300px;
+  position: sticky;
+  top: 16px;
+}
+
+/* When the three columns wrap, drop the sticky behaviour and show categories as chips. */
+@media (max-width: 1100px) {
+  .cats,
+  .summary {
+    position: static;
+  }
+}
+
+@media (max-width: 640px) {
+  .cats {
+    flex-basis: 100%;
+    flex-direction: row;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .cats::-webkit-scrollbar {
+    display: none;
+  }
+  .cat {
+    flex-shrink: 0;
+  }
+  .item {
+    gap: 12px;
+    padding: 12px;
+  }
+  .itemPhoto {
+    width: 64px;
+    height: 64px;
+  }
+  .summary {
+    flex-basis: 100%;
+  }
+}
