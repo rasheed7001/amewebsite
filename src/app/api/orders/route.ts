@@ -1,15 +1,11 @@
 import { NextResponse } from "next/server";
-import { priceCart, validateOrder, type OrderRequest } from "@/lib/order";
-import { getOrderableDishes, insertOrder } from "@/lib/repo";
+import { GST_RATE, validateOrder, type OrderRequest } from "@/lib/order";
+import { createOrder, getOrderableDishes } from "@/lib/repo";
 
 /**
- * Receives a web order.
- *
- * OPEN ITEM (design doc): how web orders reach the kitchen — email, WhatsApp,
- * an order screen or a printer — is not decided yet. Until it is, this route
- * validates the order, re-prices it from the menu on the server, saves it
- * (visible in Admin → Orders) and logs it. Add the chosen channel to
- * `deliverToKitchen`.
+ * Receives a website order. Validates it, then creates the order and its items
+ * in one database transaction (create_order), re-pricing every dish from the
+ * database. The kitchen sees it in Admin → Orders and confirms it by phone.
  */
 export async function POST(req: Request) {
   let body: Partial<OrderRequest>;
@@ -19,52 +15,41 @@ export async function POST(req: Request) {
     return NextResponse.json({ errors: { form: "Invalid request." } }, { status: 400 });
   }
 
-  const menu = getOrderableDishes();
+  const menu = await getOrderableDishes();
   const errors = validateOrder(body, menu);
   if (Object.keys(errors).length) {
     return NextResponse.json({ errors }, { status: 422 });
   }
 
   const order = body as OrderRequest;
-  const priced = priceCart(order.cart, menu);
-  const orderNumber = makeOrderNumber();
-  const placedAt = new Date().toISOString();
+  try {
+    const result = await createOrder({
+      source: "website",
+      name: order.name,
+      phone: order.phone,
+      mode: order.mode,
+      payment: order.payment,
+      address: order.address ?? null,
+      details: { car: order.car, time: order.time, note: order.note },
+      taxRate: GST_RATE,
+      items: Object.entries(order.cart)
+        .filter(([, qty]) => qty > 0)
+        .map(([dish_id, qty]) => ({ dish_id, qty })),
+    });
 
-  insertOrder({
-    number: orderNumber,
-    createdAt: placedAt,
-    name: order.name,
-    phone: order.phone,
-    mode: order.mode,
-    payment: order.payment,
-    total: priced.total,
-    details: { address: order.address, car: order.car, time: order.time, note: order.note, ...priced },
-  });
+    // Something sold out or was switched off between page load and checkout.
+    if (!result.order || result.skipped.length) {
+      const names = result.skipped.map((s) => `${s.name} (${s.reason})`).join(", ");
+      return NextResponse.json(
+        { errors: { cart: `Some dishes changed while you were ordering: ${names}. Please go back to the menu and check your order.` } },
+        { status: 409 },
+      );
+    }
 
-  await deliverToKitchen({
-    orderNumber,
-    placedAt,
-    customer: { name: order.name, phone: order.phone },
-    mode: order.mode,
-    address: order.address,
-    car: order.car,
-    time: order.time,
-    note: order.note,
-    payment: order.payment,
-    ...priced,
-  });
-
-  return NextResponse.json({ orderNumber, total: priced.total });
-}
-
-// OPEN ITEM: order-number format. Placeholder: MX-<HHMM>-<4 random digits>, in IST.
-function makeOrderNumber() {
-  const ist = new Date(Date.now() + 5.5 * 60 * 60 * 1000);
-  const hhmm = ist.toISOString().slice(11, 16).replace(":", "");
-  const rand = Math.floor(Math.random() * 10000).toString().padStart(4, "0");
-  return `MX-${hhmm}-${rand}`;
-}
-
-async function deliverToKitchen(order: Record<string, unknown>) {
-  console.log("[new order]", JSON.stringify(order, null, 2));
+    console.log(`[order] ${result.order.number} · website · ₹${result.order.total}`);
+    return NextResponse.json({ orderNumber: result.order.number, total: result.order.total });
+  } catch (e) {
+    console.error("[order]", e instanceof Error ? e.message : e);
+    return NextResponse.json({ errors: { form: "We couldn't save your order. Please try again or call us." } }, { status: 500 });
+  }
 }

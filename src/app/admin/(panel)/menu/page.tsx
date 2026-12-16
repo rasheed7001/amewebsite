@@ -8,9 +8,8 @@ import styles from "../../admin.module.css";
 
 export const metadata: Metadata = { title: "Menu & prices" };
 
-export default function MenuAdminPage() {
-  const categories = getCategories();
-  const dishes = getDishes();
+export default async function MenuAdminPage() {
+  const [categories, dishes] = await Promise.all([getCategories(), getDishes()]);
   const catLabel = (id: string | null) => categories.find((c) => c.id === id)?.label ?? "No category";
 
   return (
@@ -60,10 +59,11 @@ export default function MenuAdminPage() {
                     <span className={`${styles.pill} ${styles.pillOn}`}>On Order page</span>
                   ) : (
                     <span className={`${styles.pill} ${styles.pillOff}`}>
-                      {!d.available ? "Hidden" : d.price === null ? "Needs a price" : "Needs a category"}
+                      {!d.available ? "Hidden" : d.price === null ? "Needs a price" : d.category === null ? "Needs a category" : "Sold out"}
                     </span>
                   )}
                   {d.featured && d.available && <span className={`${styles.pill} ${styles.pillAccent}`}>Homepage</span>}
+                  {d.stock !== null && d.stock > 0 && <span className={styles.pill}>{d.stock} left</span>}
                 </span>
               </span>
               <span className={styles.itemPrice}>{formatPrice(d.price)}</span>
@@ -158,6 +158,10 @@ function DishForm({ dish, categories }: { dish?: Dish; categories: Category[] })
           </label>
         </div>
       )}
+      <label className={styles.field}>
+        Portions left (optional)
+        <input name="stock" type="number" min={0} step={1} defaultValue={dish?.stock ?? ""} placeholder="Empty = unlimited" />
+      </label>
       <label className={styles.field}>
         Order in list
         <input name="sort" type="number" step={1} defaultValue={dish?.sort ?? 9999} />

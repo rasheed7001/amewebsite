@@ -12,7 +12,7 @@ export const metadata: Metadata = {
   description: `Order from ${site.name} for delivery, takeaway or to your car. Pay cash or UPI on arrival.`,
 };
 
-export default function OrderPage() {
+export default async function OrderPage() {
   return (
     <>
       <header className="site-header">
@@ -52,7 +52,7 @@ export default function OrderPage() {
           </div>
         </section>
 
-        <OrderMenu categories={getCategories()} />
+        <OrderMenu categories={await getCategories()} />
       </main>
     </>
   );

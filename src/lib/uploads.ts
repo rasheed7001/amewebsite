@@ -1,10 +1,9 @@
 import "server-only";
 import { randomUUID } from "node:crypto";
-import { unlink, writeFile } from "node:fs/promises";
-import path from "node:path";
-import { UPLOAD_DIR } from "./db";
+import { BUSINESS_ID, sb } from "./supabase";
 
 export const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
+export const BUCKET = "media";
 
 const TYPES: Record<string, { ext: string; magic: (b: Buffer) => boolean }> = {
   "image/jpeg": { ext: "jpg", magic: (b) => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff },
@@ -12,14 +11,19 @@ const TYPES: Record<string, { ext: string; magic: (b: Buffer) => boolean }> = {
   "image/webp": { ext: "webp", magic: (b) => b.subarray(0, 4).toString() === "RIFF" && b.subarray(8, 12).toString() === "WEBP" },
 };
 
-export const MIME_BY_EXT: Record<string, string> = { jpg: "image/jpeg", png: "image/png", webp: "image/webp" };
-
-/** File names we create: uuid.ext — anything else is rejected when serving. */
-export const SAFE_NAME = /^[0-9a-f-]{36}\.(jpg|png|webp)$/;
+/** Uploads bytes to the public media bucket and returns the public URL. */
+export async function uploadImageBytes(buf: Buffer, contentType: string, ext: string): Promise<string> {
+  const path = `${BUSINESS_ID()}/${randomUUID()}.${ext}`;
+  const { error } = await sb()
+    .storage.from(BUCKET)
+    .upload(path, buf, { contentType, cacheControl: "31536000", upsert: false });
+  if (error) throw new Error(`Image upload failed: ${error.message}`);
+  return sb().storage.from(BUCKET).getPublicUrl(path).data.publicUrl;
+}
 
 /**
- * Saves an uploaded image and returns its public URL, or null when no file was chosen.
- * Throws a user-facing message for bad files.
+ * Saves an uploaded image to Supabase Storage and returns its public URL,
+ * or null when no file was chosen. Throws a user-facing message for bad files.
  */
 export async function saveImage(file: FormDataEntryValue | null): Promise<string | null> {
   if (!file || typeof file === "string" || file.size === 0) return null;
@@ -27,13 +31,15 @@ export async function saveImage(file: FormDataEntryValue | null): Promise<string
   const type = TYPES[file.type];
   const buf = Buffer.from(await file.arrayBuffer());
   if (!type || !type.magic(buf)) throw new Error("Please upload a JPG, PNG or WebP image.");
-  const name = `${randomUUID()}.${type.ext}`;
-  await writeFile(path.join(/*turbopackIgnore: true*/ UPLOAD_DIR, name), buf);
-  return `/media/${name}`;
+  return uploadImageBytes(buf, file.type, type.ext);
 }
 
-/** Deletes a previously uploaded image (ignores anything that isn't ours). */
+/** Deletes a previously uploaded image (ignores anything that isn't in our bucket). */
 export async function removeImage(url: string | null | undefined) {
-  const name = url?.startsWith("/media/") ? url.slice(7) : null;
-  if (name && SAFE_NAME.test(name)) await unlink(path.join(/*turbopackIgnore: true*/ UPLOAD_DIR, name)).catch(() => {});
+  const marker = `/storage/v1/object/public/${BUCKET}/`;
+  const i = url?.indexOf(marker) ?? -1;
+  if (!url || i < 0) return;
+  const path = decodeURIComponent(url.slice(i + marker.length));
+  if (!path.startsWith(`${BUSINESS_ID()}/`)) return; // never touch another business's files
+  await sb().storage.from(BUCKET).remove([path]);
 }

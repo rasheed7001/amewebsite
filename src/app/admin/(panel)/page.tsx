@@ -13,7 +13,7 @@ const pct = (n: number) => `${(n * 100).toFixed(n > 0 && n < 0.1 ? 1 : 0)}%`;
 export default async function DashboardPage({ searchParams }: { searchParams: Promise<{ range?: string }> }) {
   const r = Number((await searchParams).range);
   const days: RangeDays = (RANGES as readonly number[]).includes(r) ? (r as RangeDays) : 30;
-  const a = getAnalytics(days);
+  const a = await getAnalytics(days);
   const { current: c, previous: p } = a;
 
   const tiles = [

@@ -7,15 +7,20 @@ import { requireAdmin } from "@/lib/admin";
 import { SESSION_COOKIE, SESSION_HOURS, checkPassword, createSession } from "@/lib/auth";
 import type { Diet } from "@/lib/menu";
 import {
+  ORDER_STATUSES,
+  confirmOrder,
   deleteBanner,
   deleteCategory,
   deleteDish,
   getBanner,
   getCategories,
   getDish,
+  getOrder,
   saveBanner,
   saveCategory,
   saveDish,
+  updateOrder,
+  type OrderStatus,
 } from "@/lib/repo";
 import { removeImage, saveImage } from "@/lib/uploads";
 
@@ -90,7 +95,7 @@ async function run(fn: () => Promise<string>): Promise<ActionState> {
 export async function saveDishAction(_prev: ActionState, form: FormData): Promise<ActionState> {
   return run(async () => {
     const existingId = text(form, "id");
-    const existing = existingId ? getDish(existingId) : null;
+    const existing = existingId ? await getDish(existingId) : null;
     if (existingId && !existing) throw new Error("That dish no longer exists.");
 
     const name = text(form, "name", 80);
@@ -101,9 +106,12 @@ export async function saveDishAction(_prev: ActionState, form: FormData): Promis
     if (Number.isNaN(price) || (price !== null && (price < 0 || price > 100000)))
       throw new Error("Price must be a whole number of rupees.");
     const category = text(form, "category") || null;
-    if (category && !getCategories().some((c) => c.id === category)) throw new Error("Unknown category.");
+    if (category && !(await getCategories()).some((c) => c.id === category)) throw new Error("Unknown category.");
     const sort = int(form, "sort") ?? existing?.sort ?? 0;
     if (Number.isNaN(sort)) throw new Error("Order must be a whole number.");
+    const stock = int(form, "stock");
+    if (Number.isNaN(stock) || (stock !== null && (stock < 0 || stock > 100000)))
+      throw new Error("Stock must be a whole number, or empty for unlimited.");
 
     let image = existing?.image ?? null;
     const uploaded = await saveImage(form.get("image"));
@@ -115,10 +123,10 @@ export async function saveDishAction(_prev: ActionState, form: FormData): Promis
     let id = existing?.id;
     if (!id) {
       id = slug(name);
-      for (let i = 2; getDish(id); i++) id = `${slug(name)}-${i}`;
+      for (let i = 2; await getDish(id); i++) id = `${slug(name)}-${i}`;
     }
 
-    saveDish(
+    await saveDish(
       {
         id,
         name,
@@ -130,6 +138,7 @@ export async function saveDishAction(_prev: ActionState, form: FormData): Promis
         available: checked(form, "available"),
         featured: checked(form, "featured"),
         sort,
+        stock,
       },
       !existing,
     );
@@ -139,9 +148,9 @@ export async function saveDishAction(_prev: ActionState, form: FormData): Promis
 
 export async function deleteDishAction(_prev: ActionState, form: FormData): Promise<ActionState> {
   return run(async () => {
-    const dish = getDish(text(form, "id"));
+    const dish = await getDish(text(form, "id"));
     if (!dish) throw new Error("That dish no longer exists.");
-    deleteDish(dish.id);
+    await deleteDish(dish.id);
     await removeImage(dish.image);
     return `Deleted ${dish.name}.`;
   });
@@ -156,22 +165,22 @@ export async function saveCategoryAction(_prev: ActionState, form: FormData): Pr
     const sort = int(form, "sort") ?? 0;
     if (Number.isNaN(sort)) throw new Error("Order must be a whole number.");
     const existingId = text(form, "id");
-    const cats = getCategories();
+    const cats = await getCategories();
     if (existingId) {
       if (!cats.some((c) => c.id === existingId)) throw new Error("That category no longer exists.");
-      saveCategory({ id: existingId, label, sort }, false);
+      await saveCategory({ id: existingId, label, sort }, false);
       return `Saved ${label}.`;
     }
     let id = slug(label);
     for (let i = 2; cats.some((c) => c.id === id); i++) id = `${slug(label)}-${i}`;
-    saveCategory({ id, label, sort }, true);
+    await saveCategory({ id, label, sort }, true);
     return `Added ${label}.`;
   });
 }
 
 export async function deleteCategoryAction(_prev: ActionState, form: FormData): Promise<ActionState> {
   return run(async () => {
-    deleteCategory(text(form, "id"));
+    await deleteCategory(text(form, "id"));
     return "Category deleted. Its dishes are now uncategorised (hidden from the Order page).";
   });
 }
@@ -183,7 +192,7 @@ const DATE = /^\d{4}-\d{2}-\d{2}$/;
 export async function saveBannerAction(_prev: ActionState, form: FormData): Promise<ActionState> {
   return run(async () => {
     const idRaw = int(form, "id");
-    const existing = idRaw ? getBanner(idRaw) : null;
+    const existing = idRaw ? await getBanner(idRaw) : null;
     if (idRaw && !existing) throw new Error("That banner no longer exists.");
 
     const title = text(form, "title", 90);
@@ -205,7 +214,7 @@ export async function saveBannerAction(_prev: ActionState, form: FormData): Prom
       image = uploaded;
     }
 
-    saveBanner({
+    await saveBanner({
       id: existing?.id,
       title,
       subtitle: text(form, "subtitle", 200),
@@ -223,10 +232,35 @@ export async function saveBannerAction(_prev: ActionState, form: FormData): Prom
 
 export async function deleteBannerAction(_prev: ActionState, form: FormData): Promise<ActionState> {
   return run(async () => {
-    const b = getBanner(Number(text(form, "id")));
+    const b = await getBanner(Number(text(form, "id")));
     if (!b) throw new Error("That banner no longer exists.");
-    deleteBanner(b.id);
+    await deleteBanner(b.id);
     await removeImage(b.image);
     return `Deleted “${b.title}”.`;
+  });
+}
+
+/* ---------- Orders ---------- */
+
+export async function updateOrderAction(_prev: ActionState, form: FormData): Promise<ActionState> {
+  return run(async () => {
+    const order = await getOrder(Number(text(form, "id")));
+    if (!order) throw new Error("That order no longer exists.");
+    const status = text(form, "status") as OrderStatus;
+    if (!ORDER_STATUSES.includes(status)) throw new Error("Pick a valid status.");
+    const tracking = text(form, "trackingUrl");
+    if (tracking && !/^https?:\/\/\S+$/i.test(tracking)) throw new Error("Tracking link must start with http:// or https://");
+    const paid = checked(form, "paid");
+
+    // Confirming goes through the database function so stock is reduced exactly once.
+    if (status === "confirmed" && order.status === "pending") {
+      await confirmOrder(order.id, paid ? "paid" : undefined);
+    }
+    await updateOrder(order.id, {
+      status,
+      tracking_url: tracking || null,
+      ...(paid && order.paymentStatus !== "paid" ? { payment_status: "paid" } : {}),
+    });
+    return `Order ${order.number} saved.`;
   });
 }

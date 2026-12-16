@@ -22,9 +22,8 @@ const steps = [
   },
 ];
 
-export default function HomePage() {
-  const featured = getFeaturedDishes();
-  const banners = getLiveBanners();
+export default async function HomePage() {
+  const [featured, banners] = await Promise.all([getFeaturedDishes(), getLiveBanners()]);
   return (
     <>
       <header className="site-header site-header--home">

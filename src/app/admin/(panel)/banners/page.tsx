@@ -15,8 +15,8 @@ function status(b: Banner, today: string) {
   return { label: b.endsOn ? `Live until ${b.endsOn}` : "Live", cls: styles.pillOn };
 }
 
-export default function BannersAdminPage() {
-  const banners = getBanners();
+export default async function BannersAdminPage() {
+  const banners = await getBanners();
   const today = istDate(new Date());
 
   return (

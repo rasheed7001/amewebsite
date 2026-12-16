@@ -21,6 +21,8 @@ export interface Dish {
   available: boolean;
   featured: boolean;
   sort: number;
+  /** Portions left; null = unlimited (not tracked). */
+  stock: number | null;
 }
 
 /** A dish that can go in the cart. */
@@ -45,6 +47,7 @@ export const DIET: Record<Diet, { label: string; color: string }> = {
   non: { label: "Non-veg", color: "#EF4444" },
 };
 
-export const isOrderable = (d: Dish): d is OrderableDish => d.available && d.category !== null && d.price !== null;
+export const isOrderable = (d: Dish): d is OrderableDish =>
+  d.available && d.category !== null && d.price !== null && (d.stock === null || d.stock > 0);
 
 export const formatPrice = (price: number | null) => (price === null ? "[PRICE]" : `₹${price}`);

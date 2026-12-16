@@ -12,6 +12,7 @@ export const EVENT_TYPES = {
   directions: "Directions / Maps click",
   call: "Phone number click",
   social: "Instagram click",
+  whatsapp: "WhatsApp click",
 } as const;
 
 export type EventType = keyof typeof EVENT_TYPES;

@@ -1,6 +1,6 @@
 import "server-only";
-import { db } from "./db";
 import { isOrderable, type Banner, type Category, type Diet, type Dish, type OrderableDish } from "./menu";
+import { BUSINESS_ID, must, sb } from "./supabase";
 
 type Row = Record<string, unknown>;
 
@@ -15,6 +15,7 @@ const toDish = (r: Row): Dish => ({
   available: !!r.available,
   featured: !!r.featured,
   sort: Number(r.sort),
+  stock: r.stock === null || r.stock === undefined ? null : Number(r.stock),
 });
 
 const toBanner = (r: Row): Banner => ({
@@ -32,147 +33,278 @@ const toBanner = (r: Row): Banner => ({
 
 /* ---------- Menu ---------- */
 
-export function getCategories(): Category[] {
-  // node:sqlite rows have a null prototype; copy into plain objects so they can be passed to client components.
-  return (db().prepare("SELECT id, label, sort FROM categories ORDER BY sort, label").all() as Row[]).map((r) => ({
-    id: r.id as string,
-    label: r.label as string,
-    sort: Number(r.sort),
-  }));
+export async function getCategories(): Promise<Category[]> {
+  const rows = must(
+    await sb().from("categories").select("id,label,sort").eq("business_id", BUSINESS_ID()).order("sort").order("label"),
+    "Loading categories",
+  );
+  return (rows ?? []).map((r) => ({ id: r.id, label: r.label, sort: Number(r.sort) }));
 }
 
-export function getDishes(): Dish[] {
-  return (db().prepare("SELECT * FROM dishes ORDER BY sort, name").all() as Row[]).map(toDish);
+export async function getDishes(): Promise<Dish[]> {
+  const rows = must(
+    await sb().from("dishes").select("*").eq("business_id", BUSINESS_ID()).order("sort").order("name"),
+    "Loading dishes",
+  );
+  return (rows as Row[]).map(toDish);
 }
 
-export function getOrderableDishes(): OrderableDish[] {
-  return getDishes().filter(isOrderable);
+export async function getOrderableDishes(): Promise<OrderableDish[]> {
+  return (await getDishes()).filter(isOrderable);
 }
 
-export function getFeaturedDishes(): Dish[] {
-  return getDishes().filter((d) => d.featured && d.available);
+export async function getFeaturedDishes(): Promise<Dish[]> {
+  return (await getDishes()).filter((d) => d.featured && d.available);
 }
 
-export function saveDish(d: Omit<Dish, "sort"> & { sort?: number }, isNew: boolean) {
-  const params = [
-    d.name,
-    d.category,
-    d.diet,
-    d.price,
-    d.description,
-    d.image,
-    d.available ? 1 : 0,
-    d.featured ? 1 : 0,
-    d.sort ?? 0,
-    d.id,
-  ];
-  if (isNew) {
-    db()
-      .prepare(
-        "INSERT INTO dishes (name, category, diet, price, description, image, available, featured, sort, id) VALUES (?,?,?,?,?,?,?,?,?,?)",
-      )
-      .run(...params);
-  } else {
-    db()
-      .prepare(
-        "UPDATE dishes SET name=?, category=?, diet=?, price=?, description=?, image=?, available=?, featured=?, sort=? WHERE id=?",
-      )
-      .run(...params);
-  }
+export async function getDish(id: string): Promise<Dish | null> {
+  const row = must(
+    await sb().from("dishes").select("*").eq("business_id", BUSINESS_ID()).eq("id", id).maybeSingle(),
+    "Loading dish",
+  );
+  return row ? toDish(row as Row) : null;
 }
 
-export const getDish = (id: string) => {
-  const r = db().prepare("SELECT * FROM dishes WHERE id = ?").get(id) as Row | undefined;
-  return r ? toDish(r) : null;
-};
-
-export const deleteDish = (id: string) => db().prepare("DELETE FROM dishes WHERE id = ?").run(id);
-
-export function saveCategory(c: Category, isNew: boolean) {
-  if (isNew) db().prepare("INSERT INTO categories (label, sort, id) VALUES (?,?,?)").run(c.label, c.sort, c.id);
-  else db().prepare("UPDATE categories SET label=?, sort=? WHERE id=?").run(c.label, c.sort, c.id);
+export async function saveDish(d: Omit<Dish, "sort"> & { sort?: number }, isNew: boolean) {
+  const row = {
+    business_id: BUSINESS_ID(),
+    id: d.id,
+    name: d.name,
+    category: d.category,
+    diet: d.diet,
+    price: d.price,
+    description: d.description,
+    image: d.image,
+    available: d.available,
+    featured: d.featured,
+    sort: d.sort ?? 0,
+    stock: d.stock,
+    updated_at: new Date().toISOString(),
+  };
+  if (isNew) must(await sb().from("dishes").insert(row), "Adding dish");
+  else must(await sb().from("dishes").update(row).eq("business_id", BUSINESS_ID()).eq("id", d.id), "Saving dish");
 }
 
-export const deleteCategory = (id: string) => db().prepare("DELETE FROM categories WHERE id = ?").run(id);
+export async function deleteDish(id: string) {
+  must(await sb().from("dishes").delete().eq("business_id", BUSINESS_ID()).eq("id", id), "Deleting dish");
+}
+
+export async function saveCategory(c: Category, isNew: boolean) {
+  if (isNew) must(await sb().from("categories").insert({ business_id: BUSINESS_ID(), ...c }), "Adding category");
+  else
+    must(
+      await sb().from("categories").update({ label: c.label, sort: c.sort }).eq("business_id", BUSINESS_ID()).eq("id", c.id),
+      "Saving category",
+    );
+}
+
+export async function deleteCategory(id: string) {
+  must(await sb().from("categories").delete().eq("business_id", BUSINESS_ID()).eq("id", id), "Deleting category");
+}
 
 /* ---------- Banners / offers ---------- */
 
-export function getBanners(): Banner[] {
-  return (db().prepare("SELECT * FROM banners ORDER BY sort, id").all() as Row[]).map(toBanner);
+export async function getBanners(): Promise<Banner[]> {
+  const rows = must(
+    await sb().from("banners").select("*").eq("business_id", BUSINESS_ID()).order("sort").order("id"),
+    "Loading banners",
+  );
+  return (rows as Row[]).map(toBanner);
 }
 
 /** Banners to show today (IST): active and within their dates. */
-export function getLiveBanners(): Banner[] {
+export async function getLiveBanners(): Promise<Banner[]> {
   const today = istDate(new Date());
-  return getBanners().filter((b) => b.active && (!b.startsOn || b.startsOn <= today) && (!b.endsOn || b.endsOn >= today));
+  return (await getBanners()).filter(
+    (b) => b.active && (!b.startsOn || b.startsOn <= today) && (!b.endsOn || b.endsOn >= today),
+  );
 }
 
-export const getBanner = (id: number) => {
-  const r = db().prepare("SELECT * FROM banners WHERE id = ?").get(id) as Row | undefined;
-  return r ? toBanner(r) : null;
-};
-
-export function saveBanner(b: Omit<Banner, "id"> & { id?: number }) {
-  const params = [
-    b.title,
-    b.subtitle,
-    b.image,
-    b.ctaLabel,
-    b.ctaHref,
-    b.active ? 1 : 0,
-    b.startsOn,
-    b.endsOn,
-    b.sort,
-  ];
-  if (b.id) {
-    db()
-      .prepare(
-        "UPDATE banners SET title=?, subtitle=?, image=?, cta_label=?, cta_href=?, active=?, starts_on=?, ends_on=?, sort=? WHERE id=?",
-      )
-      .run(...params, b.id);
-  } else {
-    db()
-      .prepare(
-        "INSERT INTO banners (title, subtitle, image, cta_label, cta_href, active, starts_on, ends_on, sort) VALUES (?,?,?,?,?,?,?,?,?)",
-      )
-      .run(...params);
-  }
+export async function getBanner(id: number): Promise<Banner | null> {
+  const row = must(
+    await sb().from("banners").select("*").eq("business_id", BUSINESS_ID()).eq("id", id).maybeSingle(),
+    "Loading banner",
+  );
+  return row ? toBanner(row as Row) : null;
 }
 
-export const deleteBanner = (id: number) => db().prepare("DELETE FROM banners WHERE id = ?").run(id);
+export async function saveBanner(b: Omit<Banner, "id"> & { id?: number }) {
+  const row = {
+    title: b.title,
+    subtitle: b.subtitle,
+    image: b.image,
+    cta_label: b.ctaLabel,
+    cta_href: b.ctaHref,
+    active: b.active,
+    starts_on: b.startsOn,
+    ends_on: b.endsOn,
+    sort: b.sort,
+  };
+  if (b.id) must(await sb().from("banners").update(row).eq("business_id", BUSINESS_ID()).eq("id", b.id), "Saving banner");
+  else must(await sb().from("banners").insert({ business_id: BUSINESS_ID(), ...row }), "Adding banner");
+}
+
+export async function deleteBanner(id: number) {
+  must(await sb().from("banners").delete().eq("business_id", BUSINESS_ID()).eq("id", id), "Deleting banner");
+}
 
 /* ---------- Orders ---------- */
 
+export type OrderStatus = "pending" | "confirmed" | "shipped" | "delivered" | "cancelled";
+export const ORDER_STATUSES: OrderStatus[] = ["pending", "confirmed", "shipped", "delivered", "cancelled"];
+
+export interface OrderItem {
+  dish_id: string;
+  name: string;
+  unit_price: number;
+  qty: number;
+  line_total: number;
+}
+
 export interface StoredOrder {
+  id: number;
   number: string;
   createdAt: string;
+  source: "website" | "whatsapp";
+  status: OrderStatus;
   name: string;
   phone: string;
   mode: string;
-  payment: string;
+  payment: string | null;
+  paymentStatus: string;
+  subtotal: number;
+  tax: number;
+  deliveryCharge: number;
   total: number;
+  address: string | null;
   details: Record<string, unknown>;
+  customerId: number | null;
+  phoneNumberId: string | null;
+  paymentLinkUrl: string | null;
+  trackingUrl: string | null;
+  items: OrderItem[];
 }
 
-export function insertOrder(o: StoredOrder) {
-  db()
-    .prepare(
-      "INSERT INTO orders (number, created_at, name, phone, mode, payment, total, details) VALUES (?,?,?,?,?,?,?,?)",
-    )
-    .run(o.number, o.createdAt, o.name, o.phone, o.mode, o.payment, o.total, JSON.stringify(o.details));
+export const toOrder = (r: Row): StoredOrder => ({
+  id: Number(r.id),
+  number: (r.number as string) ?? "",
+  createdAt: r.created_at as string,
+  source: r.source as StoredOrder["source"],
+  status: r.status as OrderStatus,
+  name: (r.name as string) ?? "",
+  phone: (r.phone as string) ?? "",
+  mode: r.mode as string,
+  payment: (r.payment as string) ?? null,
+  paymentStatus: r.payment_status as string,
+  subtotal: Number(r.subtotal),
+  tax: Number(r.tax),
+  deliveryCharge: Number(r.delivery_charge),
+  total: Number(r.total),
+  address: (r.address as string) ?? null,
+  details: (r.details as Record<string, unknown>) ?? {},
+  customerId: r.customer_id === null || r.customer_id === undefined ? null : Number(r.customer_id),
+  phoneNumberId: (r.phone_number_id as string) ?? null,
+  paymentLinkUrl: (r.payment_link_url as string) ?? null,
+  trackingUrl: (r.tracking_url as string) ?? null,
+  items: ((r.order_items as OrderItem[]) ?? []).map((i) => ({ ...i, qty: Number(i.qty) })),
+});
+
+export interface CreateOrderInput {
+  source: "website" | "whatsapp";
+  name: string;
+  phone: string;
+  mode: string;
+  payment?: string | null;
+  address?: string | null;
+  details?: Record<string, unknown>;
+  customerId?: number | null;
+  phoneNumberId?: string | null;
+  deliveryCharge?: number;
+  taxRate: number;
+  items: { dish_id: string; qty: number }[];
 }
 
-export function getRecentOrders(limit = 100): StoredOrder[] {
-  return (db().prepare("SELECT * FROM orders ORDER BY id DESC LIMIT ?").all(limit) as Row[]).map((r) => ({
-    number: r.number as string,
-    createdAt: r.created_at as string,
-    name: r.name as string,
-    phone: r.phone as string,
-    mode: r.mode as string,
-    payment: r.payment as string,
-    total: Number(r.total),
-    details: JSON.parse(r.details as string),
-  }));
+export interface CreateOrderResult {
+  order: StoredOrder | null;
+  skipped: { dish_id: string; name: string; reason: string }[];
+}
+
+/** Creates an order + items atomically; prices and stock come from the database. */
+export async function createOrder(input: CreateOrderInput): Promise<CreateOrderResult> {
+  const res = must(
+    await sb().rpc("create_order", {
+      p: {
+        business_id: BUSINESS_ID(),
+        source: input.source,
+        name: input.name,
+        phone: input.phone,
+        mode: input.mode,
+        payment: input.payment ?? null,
+        address: input.address ?? null,
+        details: input.details ?? {},
+        customer_id: input.customerId ?? null,
+        phone_number_id: input.phoneNumberId ?? null,
+        delivery_charge: input.deliveryCharge ?? 0,
+        tax_rate: input.taxRate,
+        number_prefix: process.env.ORDER_PREFIX || "MX",
+        items: input.items,
+      },
+    }),
+    "Creating order",
+  ) as { order: Row | null; items: OrderItem[]; skipped: CreateOrderResult["skipped"] };
+  return {
+    order: res.order ? toOrder({ ...res.order, order_items: res.items }) : null,
+    skipped: res.skipped ?? [],
+  };
+}
+
+/** Marks an order confirmed (and optionally paid) and reduces stock exactly once. */
+export async function confirmOrder(orderId: number, paymentStatus?: "paid" | "unpaid" | "pending") {
+  const row = must(
+    await sb().rpc("confirm_order", { p_order_id: orderId, p_payment_status: paymentStatus ?? null }),
+    "Confirming order",
+  ) as Row;
+  return getOrder(Number(row.id));
+}
+
+export async function getOrder(id: number): Promise<StoredOrder | null> {
+  const row = must(
+    await sb().from("orders").select("*, order_items(*)").eq("business_id", BUSINESS_ID()).eq("id", id).maybeSingle(),
+    "Loading order",
+  );
+  return row ? toOrder(row as Row) : null;
+}
+
+export async function getOrders(opts: { status?: string; source?: string; limit?: number } = {}): Promise<StoredOrder[]> {
+  let q = sb()
+    .from("orders")
+    .select("*, order_items(*)")
+    .eq("business_id", BUSINESS_ID())
+    .order("created_at", { ascending: false })
+    .limit(opts.limit ?? 200);
+  if (opts.status) q = q.eq("status", opts.status);
+  if (opts.source) q = q.eq("source", opts.source);
+  return (must(await q, "Loading orders") as Row[]).map(toOrder);
+}
+
+export async function updateOrder(id: number, patch: Record<string, unknown>) {
+  const row = must(
+    await sb()
+      .from("orders")
+      .update({ ...patch, updated_at: new Date().toISOString() })
+      .eq("business_id", BUSINESS_ID())
+      .eq("id", id)
+      .select("*, order_items(*)")
+      .maybeSingle(),
+    "Updating order",
+  );
+  return row ? toOrder(row as Row) : null;
+}
+
+/* ---------- Analytics events ---------- */
+
+export async function insertEvent(e: Record<string, unknown>) {
+  must(await sb().from("events").insert({ business_id: BUSINESS_ID(), ...e }), "Recording event");
 }
 
 /* ---------- Helpers ---------- */

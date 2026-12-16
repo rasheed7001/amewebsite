@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { SESSION_COOKIE, verifySession } from "@/lib/auth";
-import { db } from "@/lib/db";
 import { isEventType } from "@/lib/events";
+import { insertEvent } from "@/lib/repo";
 
 const BOT = /bot|crawl|spider|slurp|preview|facebookexternalhit|headless|lighthouse/i;
 const str = (v: unknown, max = 120) => (typeof v === "string" && v ? v.slice(0, max) : null);
@@ -41,24 +41,22 @@ export async function POST(req: Request) {
   const value = Number.isFinite(body.value) ? Math.round(body.value as number) : null;
   const device = /mobi|android|iphone/i.test(ua) ? "mobile" : /ipad|tablet/i.test(ua) ? "tablet" : "desktop";
 
-  db()
-    .prepare(
-      `INSERT INTO events (ts, type, path, target, value, visitor, session, referrer, utm_source, utm_medium, utm_campaign, device)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-    )
-    .run(
-      new Date().toISOString(),
-      body.type,
-      str(body.path, 200),
-      str(body.target),
+  try {
+    await insertEvent({
+      type: body.type,
+      path: str(body.path, 200),
+      target: str(body.target),
       value,
       visitor,
       session,
-      str(body.referrer),
-      str(u.source, 80)?.toLowerCase() ?? null,
-      str(u.medium, 80)?.toLowerCase() ?? null,
-      str(u.campaign, 80) ?? null,
+      referrer: str(body.referrer),
+      utm_source: str(u.source, 80)?.toLowerCase() ?? null,
+      utm_medium: str(u.medium, 80)?.toLowerCase() ?? null,
+      utm_campaign: str(u.campaign, 80) ?? null,
       device,
-    );
+    });
+  } catch (e) {
+    console.error("[track]", e instanceof Error ? e.message : e);
+  }
   return new NextResponse(null, { status: 204 });
 }
