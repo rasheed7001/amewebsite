@@ -53,7 +53,10 @@ export function Footer() {
         </div>
       </div>
       <div className={`container ${styles.copy}`}>
-        © {new Date().getFullYear()} {site.shortName}, Alwarpet
+        © {new Date().getFullYear()} {site.shortName}, Alwarpet ·{" "}
+        <a href="/privacy-policy" style={{ textDecoration: "underline" }}>
+          Privacy policy
+        </a>
       </div>
     </footer>
   );

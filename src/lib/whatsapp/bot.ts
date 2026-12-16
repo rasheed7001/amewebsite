@@ -260,6 +260,7 @@ class Chat {
     if (/^(cart|my cart|basket)$/.test(t)) return this.showCart();
     if (/^checkout$/.test(t)) return this.checkout();
     if (/^(status|track|my orders?|orders?|where.*order)/.test(t)) return this.showOrders();
+    if (/\b(delete|erase|remove) (my|all my) (data|details|info|information)\b/.test(t)) return this.deletionRequest();
     if (/^(help|agent|human|support|staff|call me|talk to)/.test(t)) return this.help();
     if (/^(cancel|stop|clear|reset)$/.test(t)) return this.clearCart();
 
@@ -617,6 +618,13 @@ class Chat {
       { id: "menu", title: "Order again" },
       { id: "help", title: "Help" },
     ]);
+  }
+
+  private async deletionRequest() {
+    await this.save({ needsHuman: true });
+    return this.say(
+      "We've received your request to delete your data. Our team will remove your saved address, location and chat history within 30 days and confirm here. Order records we must keep by law are kept only for that purpose.",
+    );
   }
 
   private async help() {
