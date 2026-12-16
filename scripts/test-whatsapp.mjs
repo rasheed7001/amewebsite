@@ -1,0 +1,279 @@
+#!/usr/bin/env node
+/**
+ * End-to-end test of the WhatsApp bot against a mock Graph API.
+ *
+ *   npm run build
+ *   node --env-file=.env.local scripts/test-whatsapp.mjs
+ *
+ * Starts a fake Graph API (records what the bot sends), starts the built app on
+ * port 3200 pointed at it, seeds a throwaway business "wa-test" in Supabase,
+ * plays a full conversation through signed webhooks, checks the database, and
+ * deletes all test data at the end. Real WhatsApp is never contacted.
+ */
+import { spawn, spawnSync } from "node:child_process";
+import { createHmac, randomBytes } from "node:crypto";
+import { createServer } from "node:http";
+import { createClient } from "@supabase/supabase-js";
+
+const BIZ = "wa-test";
+const APP = "http://127.0.0.1:3200";
+const MOCK_PORT = 4010;
+const PHONE_ID = "100000000000001";
+const SECRET = randomBytes(16).toString("hex");
+const VERIFY = randomBytes(8).toString("hex");
+const ADMIN_KEY = randomBytes(16).toString("hex");
+const CUSTOMER = "919800000001";
+const RUN = randomBytes(3).toString("hex");
+
+if (!process.env.SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
+  console.error("Run with --env-file=.env.local (needs SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY).");
+  process.exit(1);
+}
+const sb = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY, { auth: { persistSession: false } });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/* ---------- mock Graph API ---------- */
+const sent = []; // { path, body }
+let outId = 0;
+const mock = createServer((req, res) => {
+  let data = "";
+  req.on("data", (c) => (data += c));
+  req.on("end", () => {
+    const body = data ? JSON.parse(data) : {};
+    const ok = req.headers.authorization === "Bearer test-token";
+    sent.push({ path: req.url, body, ok });
+    res.setHeader("Content-Type", "application/json");
+    if (!ok) return res.writeHead(401).end(JSON.stringify({ error: { message: "bad token", code: 190 } }));
+    if (req.url.endsWith("/items_batch")) return res.end(JSON.stringify({ handles: ["handle-1"] }));
+    res.end(JSON.stringify(body.status === "read" ? { success: true } : { messages: [{ id: `wamid.OUT${++outId}` }] }));
+  });
+});
+await new Promise((r) => mock.listen(MOCK_PORT, "127.0.0.1", r));
+
+/* ---------- test results ---------- */
+let pass = 0, fail = 0;
+function check(name, cond, extra = "") {
+  if (cond) { pass++; console.log(`  ✓ ${name}`); }
+  else { fail++; console.log(`  ✗ ${name} ${extra}`); }
+}
+
+/* ---------- seed + app ---------- */
+let app;
+async function cleanup() {
+  const { data: custs } = await sb.from("wa_customers").select("id").eq("business_id", BIZ);
+  await sb.from("orders").delete().eq("business_id", BIZ);
+  await sb.from("wa_customers").delete().eq("business_id", BIZ);
+  await sb.from("wa_processed_messages").delete().eq("phone_number_id", PHONE_ID);
+  await sb.from("wa_message_statuses").delete().eq("phone_number_id", PHONE_ID);
+  for (const t of ["events", "banners", "dishes", "categories"]) await sb.from(t).delete().eq("business_id", BIZ);
+  return custs?.length ?? 0;
+}
+
+try {
+  await cleanup();
+  const seed = spawnSync(process.execPath, ["scripts/import-to-supabase.mjs", "--seed", "--business", BIZ], { env: process.env, encoding: "utf8" });
+  if (seed.status !== 0) throw new Error(`seeding failed: ${seed.stderr}`);
+
+  app = spawn("npx", ["next", "start", "-p", "3200"], {
+    env: {
+      ...process.env,
+      BUSINESS_ID: BIZ,
+      ORDER_PREFIX: "WT",
+      WA_TOKEN: "test-token",
+      WA_PHONE_ID: PHONE_ID,
+      WA_VERIFY_TOKEN: VERIFY,
+      WA_APP_SECRET: SECRET,
+      WA_CATALOG_ID: "900000000000001",
+      WA_DISPLAY_NUMBER: "919800000000",
+      WA_GRAPH_BASE: `http://127.0.0.1:${MOCK_PORT}`,
+      DELIVERY_CHARGE: "30",
+      ENABLE_COD: "true",
+      ADMIN_KEY,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let appLog = "";
+  app.stdout.on("data", (d) => (appLog += d));
+  app.stderr.on("data", (d) => (appLog += d));
+  for (let i = 0; i < 60; i++) {
+    try { if ((await fetch(`${APP}/api/whatsapp/webhook`)).status) break; } catch {}
+    await sleep(500);
+  }
+
+  /* ---------- helpers ---------- */
+  let msgN = 0;
+  const messages = () => sent.filter((s) => s.path.endsWith("/messages") && s.body.status !== "read");
+  const textOf = (b) => b?.text?.body ?? b?.interactive?.body?.text ?? "";
+  const buttonIds = (b) => (b?.interactive?.action?.buttons ?? []).map((x) => x.reply.id);
+  const rowIds = (b) => (b?.interactive?.action?.sections ?? []).flatMap((s) => s.rows.map((r) => r.id));
+
+  async function post(payload, sig) {
+    const raw = JSON.stringify(payload);
+    return fetch(`${APP}/api/whatsapp/webhook`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Hub-Signature-256": sig ?? "sha256=" + createHmac("sha256", SECRET).update(raw).digest("hex") },
+      body: raw,
+    });
+  }
+  const envelope = (message) => ({
+    object: "whatsapp_business_account",
+    entry: [{ id: "waba", changes: [{ field: "messages", value: {
+      messaging_product: "whatsapp",
+      metadata: { display_phone_number: "919800000000", phone_number_id: PHONE_ID },
+      contacts: [{ wa_id: CUSTOMER, profile: { name: "Test Customer" } }],
+      messages: [{ from: CUSTOMER, timestamp: String(Math.floor(Date.now() / 1000)), ...message }],
+    } }] }],
+  });
+  /** Sends a message and waits for the bot's reply (or `expect` replies). */
+  async function say(message, { id, expect = 1 } = {}) {
+    const before = messages().length;
+    const res = await post(envelope({ id: id ?? `wamid.TEST${RUN}${++msgN}`, ...message }));
+    if (res.status !== 200) throw new Error(`webhook answered ${res.status}`);
+    for (let i = 0; i < 40 && messages().length < before + expect; i++) await sleep(150);
+    await sleep(expect === 0 ? 1500 : 100);
+    return messages().slice(before).map((s) => s.body);
+  }
+  const text = (body) => say({ type: "text", text: { body } });
+  const tap = (id, title = id) => say({ type: "interactive", interactive: { type: "button_reply", button_reply: { id, title } } });
+  const pick = (id, title = id) => say({ type: "interactive", interactive: { type: "list_reply", list_reply: { id, title } } });
+
+  /* ---------- tests ---------- */
+  console.log("Webhook security");
+  let r = await fetch(`${APP}/api/whatsapp/webhook?hub.mode=subscribe&hub.verify_token=${VERIFY}&hub.challenge=12345`);
+  check("verification echoes the challenge", r.status === 200 && (await r.text()) === "12345");
+  r = await fetch(`${APP}/api/whatsapp/webhook?hub.mode=subscribe&hub.verify_token=wrong&hub.challenge=1`);
+  check("wrong verify token is refused", r.status === 403);
+  r = await post(envelope({ id: "wamid.BAD", type: "text", text: { body: "hi" } }), "sha256=" + "0".repeat(64));
+  check("bad signature is refused (401)", r.status === 401);
+  r = await post(envelope({ id: "wamid.BAD2", type: "text", text: { body: "hi" } }), "");
+  check("missing signature is refused (401)", r.status === 401);
+
+  console.log("Conversation");
+  let out = await text("hi");
+  check("greeting gets the welcome buttons", buttonIds(out[0]).join() === "menu,orders,help", JSON.stringify(out[0]));
+  check("welcome uses the customer's name", textOf(out[0]).includes("Hi Test!"));
+  check("bot marks the message read", sent.some((s) => s.body.status === "read"));
+  check("Graph calls use the bearer token", sent.every((s) => s.ok));
+
+  out = await tap("menu", "View menu");
+  check("with a catalog, menu opens the WhatsApp catalog", out[0]?.interactive?.type === "catalog_message");
+
+  out = await pick("cats:0");
+  const cats = rowIds(out[0]);
+  check("category list (≤10 rows)", out[0]?.interactive?.type === "list" && cats.length > 0 && cats.length <= 10, cats.join());
+  out = await pick("cats:1");
+  check("second page of categories", rowIds(out[0]).length > 0);
+
+  out = await pick("cat:dosa:0");
+  const dishRows = rowIds(out[0]);
+  check("dish list for Dosa", dishRows.some((id) => id.startsWith("dish:")), dishRows.join());
+  const titlesOk = (out[0]?.interactive?.action?.sections ?? []).every((s) => s.rows.every((x) => x.title.length <= 24 && (x.description ?? "").length <= 72));
+  check("list titles/descriptions within WhatsApp limits", titlesOk);
+
+  const sku = "midnight-keema-dosa-mutton";
+  await sb.from("dishes").update({ stock: 2 }).eq("business_id", BIZ).eq("id", sku);
+  out = await pick(`dish:${sku}`);
+  check("dish card offers Add buttons, capped by stock (2 left)", buttonIds(out[0]).join() === `add:${sku}:1,add:${sku}:2`, buttonIds(out[0]).join());
+  check("low stock shown in footer", (out[0]?.interactive?.footer?.text ?? "").includes("Only 2 left"));
+
+  out = await tap(`add:${sku}:2`, "Add 2");
+  check("cart shows the bill with GST and delivery", /2 × Midnight Keema Dosa \(Mutton\)\s+₹698/.test(textOf(out[0])) && textOf(out[0]).includes("GST (5%)  ₹35") && textOf(out[0]).includes("Delivery  ₹30") && textOf(out[0]).includes("Total  ₹763"), textOf(out[0]));
+  check("cart buttons", buttonIds(out[0]).join() === "checkout,menu,clear");
+
+  const dupId = `wamid.TEST${RUN}dup`;
+  await say({ type: "text", text: { body: "cart" } }, { id: dupId });
+  out = await say({ type: "text", text: { body: "cart" } }, { id: dupId, expect: 0 });
+  check("a retried webhook (same message id) is ignored", out.length === 0);
+
+  out = await tap("checkout");
+  check("first checkout asks for a location / address", out[0]?.interactive?.type === "location_request_message");
+  out = await text("12");
+  check("too-short address is rejected", textOf(out[0]).includes("full address"));
+  out = await say({ type: "location", location: { latitude: 13.03, longitude: 80.25, name: "Test Towers", address: "TTK Road, Alwarpet" } });
+  check("location pin asks for door number", textOf(out[0]).includes("door / flat number"));
+  out = await text("Flat 4B, near the park");
+  check("summary shows address and COD button", textOf(out[0]).includes("Flat 4B, near the park, Test Towers, TTK Road, Alwarpet") && buttonIds(out[0])[0] === "pay_cod", textOf(out[0]));
+
+  out = await tap("pay_cod", "Confirm · Cash");
+  const confirmText = textOf(out[0]);
+  const number = confirmText.match(/WT-\d{5}/)?.[0];
+  check("order confirmed with an order number", !!number && confirmText.includes("₹763"), confirmText);
+  out = await tap("pay_cod", "Confirm · Cash");
+  check("a second tap does not place a duplicate order", !textOf(out[0]).includes("confirmed!"));
+
+  const { data: orders } = await sb.from("orders").select("*, order_items(*)").eq("business_id", BIZ);
+  check("exactly one order in the database", orders?.length === 1, String(orders?.length));
+  const o = orders?.[0] ?? {};
+  check("order: whatsapp / cod / confirmed / unpaid", o.source === "whatsapp" && o.payment === "cod" && o.status === "confirmed" && o.payment_status === "unpaid");
+  check("order totals 698 + 35 + 30 = 763", o.subtotal === 698 && o.tax === 35 && o.delivery_charge === 30 && o.total === 763);
+  check("order has customer, phone and location", o.customer_id && o.phone === `+${CUSTOMER}` && o.details?.location?.latitude === 13.03);
+  const { data: dish } = await sb.from("dishes").select("stock").eq("business_id", BIZ).eq("id", sku).single();
+  check("stock reduced from 2 to 0", dish?.stock === 0, String(dish?.stock));
+
+  out = await pick(`dish:${sku}`);
+  check("sold-out dish can't be added", textOf(out[0]).includes("isn't available"));
+
+  console.log("WhatsApp catalog cart");
+  out = await say({ type: "order", order: { catalog_id: "900000000000001", product_items: [
+    { product_retailer_id: "mutton-kothu-parotta", quantity: "1", item_price: 1, currency: "INR" },
+    { product_retailer_id: "no-such-dish", quantity: "1", item_price: 1, currency: "INR" },
+  ] } });
+  check("catalog cart goes to checkout with the saved address", buttonIds(out[0]).join() === "addr_saved,addr_new,cancel", JSON.stringify(out[0]));
+  out = await tap("addr_saved");
+  check("summary re-priced from our menu (₹299 + ₹15 + ₹30 = ₹344), unknown item dropped", textOf(out[0]).includes("Total  ₹344") && !textOf(out[0]).includes("no-such-dish"), textOf(out[0]));
+  out = await tap("cancel");
+  check("cancel keeps the cart", textOf(out[0]).includes("cart is saved"));
+
+  console.log("Other paths");
+  out = await text("Hi! I'd like to order Mutton Kothu Parotta [mutton-kothu-parotta]");
+  check("website link message opens that dish", buttonIds(out[0])[0] === "add:mutton-kothu-parotta:1");
+  out = await text("status");
+  check("status lists the order", textOf(out[0]).includes(number ?? "WT-") && textOf(out[0]).includes("Confirmed"));
+  out = await text("help");
+  const { data: cust } = await sb.from("wa_customers").select("id, needs_human, name, saved_address").eq("business_id", BIZ).single();
+  check("help flags the chat for a person", cust?.needs_human === true && textOf(out[0]).includes("team"));
+  out = await text("random question about parking");
+  check("while a person is handling it, the bot stays quiet", out.length === 0);
+  check("customer name and address saved", cust?.name === "Test Customer" && cust?.saved_address?.startsWith("Flat 4B"));
+  const { count: logged } = await sb.from("wa_messages").select("*", { count: "exact", head: true }).eq("customer_id", cust?.id);
+  check("conversation is logged both ways", (logged ?? 0) > 20, String(logged));
+
+  console.log("Statuses, links, admin API");
+  r = await post({ object: "whatsapp_business_account", entry: [{ changes: [{ field: "messages", value: { metadata: { phone_number_id: PHONE_ID }, statuses: [{ id: "wamid.OUT1", status: "delivered", recipient_id: CUSTOMER, timestamp: "1700000000" }] } }] }] });
+  await sleep(1500);
+  const { count: st } = await sb.from("wa_message_statuses").select("*", { count: "exact", head: true }).eq("phone_number_id", PHONE_ID);
+  check("delivery status stored", r.status === 200 && st === 1);
+  r = await post({ object: "whatsapp_business_account", entry: [{ changes: [{ field: "messages", value: { metadata: { phone_number_id: "999" }, messages: [{ id: `wamid.TEST${RUN}other`, from: CUSTOMER, type: "text", text: { body: "hi" } }] } }] }] });
+  await sleep(1200);
+  check("messages for another phone number id are ignored", r.status === 200 && !sent.some((s) => s.path.includes("/999/")));
+
+  r = await fetch(`${APP}/order/mutton-kothu-parotta`, { redirect: "manual" });
+  const loc = r.headers.get("location") ?? "";
+  check("/order/<dish> redirects to wa.me with the dish tag", r.status === 302 && loc.startsWith("https://wa.me/919800000000?text=") && decodeURIComponent(loc).includes("[mutton-kothu-parotta]"), loc);
+  r = await fetch(`${APP}/order/not-a-dish`, { redirect: "manual" });
+  check("unknown dish link falls back to /order", (r.headers.get("location") ?? "").endsWith("/order"));
+
+  r = await fetch(`${APP}/api/admin/whatsapp/catalog-sync`, { method: "POST" });
+  check("catalog sync without key is refused", r.status === 401);
+  r = await fetch(`${APP}/api/admin/whatsapp/catalog-sync`, { method: "POST", headers: { "x-admin-key": ADMIN_KEY } });
+  const sync = await r.json();
+  const batch = sent.filter((s) => s.path.endsWith("/items_batch")).at(-1)?.body;
+  check("catalog sync with x-admin-key sends the menu", r.status === 200 && sync.sent === 115 && batch?.requests?.length === 115, JSON.stringify(sync));
+  const soldOut = batch?.requests?.find((q) => q.data.id === sku)?.data;
+  check("catalog item format (price, image, out of stock)", soldOut?.price === "349.00 INR" && soldOut?.availability === "out of stock" && soldOut?.image_link?.endsWith("/logo.png") && soldOut?.inventory === 0, JSON.stringify(soldOut));
+  r = await fetch(`${APP}/api/admin/whatsapp/conversations`, { headers: { "x-admin-key": ADMIN_KEY } });
+  const conv = await r.json();
+  check("conversations API lists the chat", conv.conversations?.[0]?.waId === CUSTOMER);
+
+  const errors = appLog.split("\n").filter((l) => /error/i.test(l) && !/catalog sync failed/.test(l));
+  check("no server errors logged", errors.length === 0, errors.slice(0, 3).join("\n"));
+} catch (e) {
+  fail++;
+  console.error("Test run failed:", e);
+} finally {
+  app?.kill();
+  mock.close();
+  const n = await cleanup().catch(() => "?");
+  console.log(`\n${pass} passed, ${fail} failed. Test data removed (${n} test customer).`);
+  process.exit(fail ? 1 : 0);
+}

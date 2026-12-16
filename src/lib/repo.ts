@@ -287,6 +287,21 @@ export async function getOrders(opts: { status?: string; source?: string; limit?
   return (must(await q, "Loading orders") as Row[]).map(toOrder);
 }
 
+/** Latest orders placed by one WhatsApp customer. */
+export async function getCustomerOrders(customerId: number, limit = 3): Promise<StoredOrder[]> {
+  const rows = must(
+    await sb()
+      .from("orders")
+      .select("*, order_items(*)")
+      .eq("business_id", BUSINESS_ID())
+      .eq("customer_id", customerId)
+      .order("created_at", { ascending: false })
+      .limit(limit),
+    "Loading orders",
+  );
+  return ((rows ?? []) as Row[]).map(toOrder);
+}
+
 export async function updateOrder(id: number, patch: Record<string, unknown>) {
   const row = must(
     await sb()

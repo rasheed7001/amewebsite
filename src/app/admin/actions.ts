@@ -3,6 +3,7 @@
 import { cookies, headers } from "next/headers";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
+import { after } from "next/server";
 import { requireAdmin, requireOwner } from "@/lib/admin";
 import {
   MIN_PASSWORD,
@@ -37,6 +38,9 @@ import {
   type OrderStatus,
 } from "@/lib/repo";
 import { removeImage, saveImage } from "@/lib/uploads";
+import { notifyOrderStatus, sendStaffReply } from "@/lib/whatsapp/bot";
+import { syncCatalog, syncCatalogQuietly } from "@/lib/whatsapp/catalog";
+import { saveCustomer } from "@/lib/whatsapp/store";
 
 export type ActionState = { ok?: string; error?: string } | null;
 
@@ -169,6 +173,8 @@ export async function saveDishAction(_prev: ActionState, form: FormData): Promis
       },
       !existing,
     );
+    const savedId = id;
+    after(() => syncCatalogQuietly({ ids: [savedId] }));
     return existing ? `Saved ${name}.` : `Added ${name}.`;
   });
 }
@@ -179,6 +185,7 @@ export async function deleteDishAction(_prev: ActionState, form: FormData): Prom
     if (!dish) throw new Error("That dish no longer exists.");
     await deleteDish(dish.id);
     await removeImage(dish.image);
+    after(() => syncCatalogQuietly({ deleteIds: [dish.id] }));
     return `Deleted ${dish.name}.`;
   });
 }
@@ -283,12 +290,16 @@ export async function updateOrderAction(_prev: ActionState, form: FormData): Pro
     if (status === "confirmed" && order.status === "pending") {
       await confirmOrder(order.id, paid ? "paid" : undefined);
     }
-    await updateOrder(order.id, {
+    const updated = await updateOrder(order.id, {
       status,
       tracking_url: tracking || null,
       ...(paid && order.paymentStatus !== "paid" ? { payment_status: "paid" } : {}),
     });
-    return `Order ${order.number} saved.`;
+    // Tell WhatsApp customers when their order moves on.
+    if (updated && updated.source === "whatsapp" && updated.status !== order.status) {
+      after(() => notifyOrderStatus(updated).catch((e) => console.error("[whatsapp] status message failed:", e)));
+    }
+    return `Order ${order.number} saved${updated?.source === "whatsapp" && updated.status !== order.status ? "; customer notified on WhatsApp" : ""}.`;
   });
 }
 
@@ -366,4 +377,37 @@ export async function deleteAdminAction(_prev: ActionState, form: FormData): Pro
 async function ensureAnotherOwner(removingId: number) {
   const owners = (await listAdmins()).filter((a) => a.role === "owner" && a.active && a.id !== removingId);
   if (!owners.length) throw new Error("Keep at least one active owner.");
+}
+
+/* ---------- WhatsApp ---------- */
+
+export async function syncCatalogAction(_prev: ActionState, _form: FormData): Promise<ActionState> {
+  await requireAdmin();
+  try {
+    const r = await syncCatalog();
+    if (!r.ok) return { error: `Catalog sync failed: ${r.error}` };
+    return { ok: `Sent ${r.sent} dishes to the WhatsApp catalog.` };
+  } catch (e) {
+    return { error: e instanceof Error ? e.message : "Catalog sync failed." };
+  }
+}
+
+export async function staffReplyAction(_prev: ActionState, form: FormData): Promise<ActionState> {
+  await requireAdmin();
+  try {
+    const body = text(form, "text", 1000);
+    if (!body) return { error: "Type a message first." };
+    await sendStaffReply(Number(text(form, "customerId")), body);
+    revalidatePath("/admin/whatsapp");
+    return { ok: "Sent." };
+  } catch (e) {
+    return { error: e instanceof Error ? e.message : "Couldn't send." };
+  }
+}
+
+export async function setHandledAction(_prev: ActionState, form: FormData): Promise<ActionState> {
+  await requireAdmin();
+  await saveCustomer(Number(text(form, "customerId")), { needsHuman: text(form, "needsHuman") === "true" });
+  revalidatePath("/admin/whatsapp");
+  return { ok: "Updated." };
 }
