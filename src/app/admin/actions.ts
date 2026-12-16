@@ -3,8 +3,22 @@
 import { cookies, headers } from "next/headers";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
-import { requireAdmin } from "@/lib/admin";
-import { SESSION_COOKIE, SESSION_HOURS, checkPassword, createSession } from "@/lib/auth";
+import { requireAdmin, requireOwner } from "@/lib/admin";
+import {
+  MIN_PASSWORD,
+  SESSION_COOKIE,
+  SESSION_HOURS,
+  checkLogin,
+  createAdmin,
+  createSession,
+  deleteAdmin,
+  endSession,
+  listAdmins,
+  setAdminActive,
+  setPassword,
+  verifyPassword,
+} from "@/lib/auth";
+import { sb } from "@/lib/supabase";
 import type { Diet } from "@/lib/menu";
 import {
   ORDER_STATUSES,
@@ -32,18 +46,29 @@ const failures = new Map<string, { count: number; until: number }>();
 
 export async function login(_prev: ActionState, form: FormData): Promise<ActionState> {
   const ip = (await headers()).get("x-forwarded-for")?.split(",")[0].trim() || "local";
-  const f = failures.get(ip);
+  const email = String(form.get("email") ?? "").trim().toLowerCase().slice(0, 200);
+  const key = `${ip}|${email}`;
+  const f = failures.get(key) ?? failures.get(ip);
   if (f && f.until > Date.now()) return { error: "Too many attempts. Try again in a few minutes." };
 
-  if (!process.env.ADMIN_PASSWORD) return { error: "ADMIN_PASSWORD is not set on the server." };
-  if (!(await checkPassword(String(form.get("password") ?? "")))) {
-    const count = (f?.count ?? 0) + 1;
-    failures.set(ip, { count, until: count >= 5 ? Date.now() + 10 * 60_000 : 0 });
-    return { error: "Wrong password." };
+  let admin;
+  try {
+    admin = await checkLogin(email, String(form.get("password") ?? "").slice(0, 200));
+  } catch (e) {
+    console.error("[admin] login failed:", e);
+    return { error: "Couldn't sign in right now. Please try again." };
   }
-  failures.delete(ip);
+  if (!admin) {
+    for (const k of [key, ip]) {
+      const c = (failures.get(k)?.count ?? 0) + 1;
+      failures.set(k, { count: c, until: c >= (k === ip ? 20 : 5) ? Date.now() + 10 * 60_000 : 0 });
+    }
+    if (failures.size > 5000) failures.clear();
+    return { error: "Wrong email or password." };
+  }
+  failures.delete(key);
 
-  (await cookies()).set(SESSION_COOKIE, await createSession(), {
+  (await cookies()).set(SESSION_COOKIE, await createSession(admin.id), {
     httpOnly: true,
     sameSite: "lax",
     secure: process.env.NODE_ENV === "production",
@@ -54,7 +79,9 @@ export async function login(_prev: ActionState, form: FormData): Promise<ActionS
 }
 
 export async function logout() {
-  (await cookies()).delete(SESSION_COOKIE);
+  const jar = await cookies();
+  await endSession(jar.get(SESSION_COOKIE)?.value).catch(() => {});
+  jar.delete(SESSION_COOKIE);
   redirect("/admin/login");
 }
 
@@ -263,4 +290,80 @@ export async function updateOrderAction(_prev: ActionState, form: FormData): Pro
     });
     return `Order ${order.number} saved.`;
   });
+}
+
+/* ---------- Team (admin accounts) ---------- */
+
+const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+function checkNewPassword(pw: string, confirm: string) {
+  if (pw.length < MIN_PASSWORD) throw new Error(`Use at least ${MIN_PASSWORD} characters for the password.`);
+  if (pw.length > 200) throw new Error("That password is too long.");
+  if (pw !== confirm) throw new Error("The two passwords don't match.");
+}
+
+async function runAdmin(fn: () => Promise<string>): Promise<ActionState> {
+  try {
+    return { ok: await fn() };
+  } catch (e) {
+    if (e && typeof e === "object" && "digest" in e) throw e; // let redirect() through
+    return { error: e instanceof Error ? e.message : "Something went wrong." };
+  }
+}
+
+export async function changePasswordAction(_prev: ActionState, form: FormData): Promise<ActionState> {
+  const me = await requireAdmin();
+  return runAdmin(async () => {
+    const { data } = await sb().from("admin_users").select("password_hash").eq("id", me.id).single();
+    if (!data || !(await verifyPassword(String(form.get("current") ?? ""), data.password_hash as string)))
+      throw new Error("Your current password is wrong.");
+    const pw = String(form.get("password") ?? "");
+    checkNewPassword(pw, String(form.get("confirm") ?? ""));
+    await setPassword(me.id, pw, (await cookies()).get(SESSION_COOKIE)?.value);
+    return "Password changed. Other devices have been signed out.";
+  });
+}
+
+export async function addAdminAction(_prev: ActionState, form: FormData): Promise<ActionState> {
+  return runAdmin(async () => {
+    await requireOwner();
+    const email = text(form, "email", 200).toLowerCase();
+    if (!EMAIL.test(email)) throw new Error("Enter a valid email address.");
+    const pw = String(form.get("password") ?? "");
+    checkNewPassword(pw, String(form.get("confirm") ?? ""));
+    const role = text(form, "role") === "owner" ? "owner" : "staff";
+    await createAdmin({ email, name: text(form, "name", 80), password: pw, role });
+    revalidatePath("/admin/team");
+    return `Added ${email}. Share the password with them privately.`;
+  });
+}
+
+export async function setAdminActiveAction(_prev: ActionState, form: FormData): Promise<ActionState> {
+  return runAdmin(async () => {
+    const me = await requireOwner();
+    const id = Number(text(form, "id"));
+    if (id === me.id) throw new Error("You can't turn off your own account.");
+    const active = text(form, "active") === "true";
+    if (!active) await ensureAnotherOwner(id);
+    await setAdminActive(id, active);
+    revalidatePath("/admin/team");
+    return active ? "Account turned on." : "Account turned off and signed out.";
+  });
+}
+
+export async function deleteAdminAction(_prev: ActionState, form: FormData): Promise<ActionState> {
+  return runAdmin(async () => {
+    const me = await requireOwner();
+    const id = Number(text(form, "id"));
+    if (id === me.id) throw new Error("You can't remove your own account.");
+    await ensureAnotherOwner(id);
+    await deleteAdmin(id);
+    revalidatePath("/admin/team");
+    return "Admin removed.";
+  });
+}
+
+/** Never leave the business without an active owner. */
+async function ensureAnotherOwner(removingId: number) {
+  const owners = (await listAdmins()).filter((a) => a.role === "owner" && a.active && a.id !== removingId);
+  if (!owners.length) throw new Error("Keep at least one active owner.");
 }

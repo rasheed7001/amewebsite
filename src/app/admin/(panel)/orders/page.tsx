@@ -70,7 +70,7 @@ export default async function OrdersAdminPage({ searchParams }: { searchParams: 
               const address = o.address ?? d.address;
               return (
                 <details key={o.id} className={styles.item}>
-                  <summary className={styles.itemSummary}>
+                  <summary className={styles.itemSummary} style={{ gridTemplateColumns: "1fr auto auto auto" }}>
                     <div className={styles.itemTitle}>
                       <span className={styles.itemName}>
                         {o.number} · {o.name || o.phone}

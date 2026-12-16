@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { SESSION_COOKIE, verifySession } from "@/lib/auth";
+import { SESSION_COOKIE, getSessionAdmin } from "@/lib/auth";
 import { isEventType } from "@/lib/events";
 import { insertEvent } from "@/lib/repo";
 
@@ -23,7 +23,7 @@ export async function POST(req: Request) {
 
   // Don't count the restaurant's own admin browsing.
   const cookie = req.headers.get("cookie")?.match(new RegExp(`${SESSION_COOKIE}=([^;]+)`))?.[1];
-  if (await verifySession(cookie ? decodeURIComponent(cookie) : undefined)) return new NextResponse(null, { status: 204 });
+  if (cookie && (await getSessionAdmin(decodeURIComponent(cookie)))) return new NextResponse(null, { status: 204 });
 
   let body: Record<string, unknown>;
   try {

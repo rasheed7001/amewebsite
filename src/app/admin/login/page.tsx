@@ -19,8 +19,12 @@ export default async function LoginPage() {
         </h1>
         <ActionForm action={login} submitLabel="Sign in" pendingLabel="Signing in…">
           <label className={styles.field}>
+            Email
+            <input type="email" name="email" autoComplete="username" required autoFocus maxLength={200} />
+          </label>
+          <label className={styles.field}>
             Password
-            <input type="password" name="password" autoComplete="current-password" required autoFocus />
+            <input type="password" name="password" autoComplete="current-password" required maxLength={200} />
           </label>
         </ActionForm>
       </div>
