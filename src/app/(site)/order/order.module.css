@@ -57,6 +57,10 @@
   gap: 6px;
   position: sticky;
   top: 16px;
+  /* 16 categories: scroll the list rather than let it run off the screen. */
+  max-height: calc(100vh - 32px);
+  overflow-y: auto;
+  scrollbar-width: thin;
 }
 .cat {
   min-height: 44px;
@@ -90,6 +94,20 @@
 .menuHeading {
   font-size: 26px;
   margin-bottom: 4px;
+}
+.group {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.group + .group {
+  margin-top: 20px;
+}
+.groupHeading {
+  font-size: 20px;
+  color: var(--accent);
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
 }
 
 .item {
@@ -169,6 +187,7 @@
   .cats,
   .summary {
     position: static;
+    max-height: none;
   }
 }
 

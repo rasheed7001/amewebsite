@@ -57,7 +57,7 @@ First-party and anonymous: a random visitor ID in the browser, with no names, ph
 ## Where to change things
 
 - **Restaurant facts, links, placeholders** (`[YEAR]`, `[DELIVERY AREA]`, `[FEE]`, Swiggy/Zomato links, map, story): `src/lib/site.ts`
-- **Dishes, prices, photos, categories, offers**: in the admin (the starting menu is seeded from `src/lib/db.ts`)
+- **Dishes, prices, photos, categories, offers**: in the admin (the starting menu, from the printed menu card, is in `src/lib/menuData.ts`)
 - **GST rate, delivery modes, time slots, validation**: `src/lib/order.ts`
 - **Where orders go**: `deliverToKitchen()` in `src/app/api/orders/route.ts` (it only logs to the console for now)
 - **Colours and shared styles**: `src/app/globals.css`

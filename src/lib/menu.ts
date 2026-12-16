@@ -48,5 +48,3 @@ export const DIET: Record<Diet, { label: string; color: string }> = {
 export const isOrderable = (d: Dish): d is OrderableDish => d.available && d.category !== null && d.price !== null;
 
 export const formatPrice = (price: number | null) => (price === null ? "[PRICE]" : `₹${price}`);
-
-export const placeholderDescription = (d: Dish) => d.description || "[Short description]";

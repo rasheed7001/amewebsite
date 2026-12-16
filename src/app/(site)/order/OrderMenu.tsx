@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useState } from "react";
 import { useCart } from "@/components/CartProvider";
 import { DishPhoto, FoodMark } from "@/components/ui";
-import { DIET, placeholderDescription, type Category } from "@/lib/menu";
+import { DIET, type Category, type OrderableDish } from "@/lib/menu";
 import { track } from "@/lib/track";
 import styles from "./order.module.css";
 
@@ -13,11 +13,52 @@ export function OrderMenu({ categories }: { categories: Category[] }) {
   const { cart, change, priced, menu } = useCart();
 
   const tabs = [{ id: "all", label: "All dishes" }, ...categories.filter((c) => menu.some((d) => d.category === c.id))];
-  const items = menu.filter((d) => cat === "all" || d.category === cat);
   const heading = tabs.find((c) => c.id === cat)?.label ?? "All dishes";
+  // "All dishes" is grouped under category headings; a single category is one group.
+  const groups = tabs
+    .filter((c) => c.id !== "all" && (cat === "all" || c.id === cat))
+    .map((c) => ({ id: c.id, label: c.label, items: menu.filter((d) => d.category === c.id) }))
+    .filter((g) => g.items.length > 0);
   const add = (id: string, name: string) => {
     if (!cart[id]) track("add_to_cart", { target: name });
     change(id, 1);
+  };
+
+  const renderItem = (d: OrderableDish) => {
+    const qty = cart[d.id] ?? 0;
+    return (
+      <div key={d.id} className={styles.item}>
+        <DishPhoto src={d.image} className={styles.itemPhoto} />
+        <div className={styles.itemInfo}>
+          <div className={styles.itemName}>
+            <FoodMark diet={d.diet} />
+            <span>{d.name}</span>
+          </div>
+          <span className={styles.itemDesc}>
+            {DIET[d.diet].label}
+            {d.description && ` · ${d.description}`}
+          </span>
+          <span className={styles.itemPrice}>₹{d.price}</span>
+        </div>
+        {qty > 0 ? (
+          <div className={styles.stepper}>
+            <button type="button" aria-label={`Fewer ${d.name}`} onClick={() => change(d.id, -1)}>
+              −
+            </button>
+            <span aria-live="polite" aria-label={`${qty} in order`}>
+              {qty}
+            </span>
+            <button type="button" className="accent" aria-label={`More ${d.name}`} onClick={() => add(d.id, d.name)}>
+              +
+            </button>
+          </div>
+        ) : (
+          <button type="button" className={`btn btn-primary ${styles.add}`} onClick={() => add(d.id, d.name)}>
+            Add<span className="sr-only"> {d.name}</span>
+          </button>
+        )}
+      </div>
+    );
   };
 
   return (
@@ -43,42 +84,13 @@ export function OrderMenu({ categories }: { categories: Category[] }) {
         <h2 className={`display ${styles.menuHeading}`} aria-live="polite">
           {heading}
         </h2>
-        {items.length === 0 && <p className="subtle">No dishes are available right now. Please check back soon.</p>}
-        {items.map((d) => {
-          const qty = cart[d.id] ?? 0;
-          return (
-            <div key={d.id} className={styles.item}>
-              <DishPhoto src={d.image} className={styles.itemPhoto} />
-              <div className={styles.itemInfo}>
-                <div className={styles.itemName}>
-                  <FoodMark diet={d.diet} />
-                  <span>{d.name}</span>
-                </div>
-                <span className={styles.itemDesc}>
-                  {DIET[d.diet].label} · {placeholderDescription(d)}
-                </span>
-                <span className={styles.itemPrice}>₹{d.price}</span>
-              </div>
-              {qty > 0 ? (
-                <div className={styles.stepper}>
-                  <button type="button" aria-label={`Fewer ${d.name}`} onClick={() => change(d.id, -1)}>
-                    −
-                  </button>
-                  <span aria-live="polite" aria-label={`${qty} in order`}>
-                    {qty}
-                  </span>
-                  <button type="button" className="accent" aria-label={`More ${d.name}`} onClick={() => add(d.id, d.name)}>
-                    +
-                  </button>
-                </div>
-              ) : (
-                <button type="button" className={`btn btn-primary ${styles.add}`} onClick={() => add(d.id, d.name)}>
-                  Add<span className="sr-only"> {d.name}</span>
-                </button>
-              )}
-            </div>
-          );
-        })}
+        {groups.length === 0 && <p className="subtle">No dishes are available right now. Please check back soon.</p>}
+        {groups.map((g) => (
+          <div key={g.id} className={styles.group}>
+            {cat === "all" && <h3 className={`display ${styles.groupHeading}`}>{g.label}</h3>}
+            {g.items.map((d) => renderItem(d))}
+          </div>
+        ))}
       </div>
 
       <aside aria-label="Your order" className={`summary ${styles.summary}`}>

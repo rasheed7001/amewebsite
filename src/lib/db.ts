@@ -2,6 +2,7 @@ import "server-only";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { CARRY_OVER, FEATURED, MENU, slugify } from "./menuData";
 
 /** Where the database and uploaded images live. Override with DATA_DIR. */
 export const DATA_DIR = path.resolve(/*turbopackIgnore: true*/ process.env.DATA_DIR || path.join(process.cwd(), "data"));
@@ -68,32 +69,89 @@ CREATE INDEX IF NOT EXISTS events_type_ts ON events(type, ts);
 CREATE INDEX IF NOT EXISTS orders_created ON orders(created_at);
 `;
 
-const SEED_CATEGORIES = [
-  ["kothu", "Kothu Paratha", 1],
-  ["paratha", "Parathas", 2],
-  ["rice", "Rice & Curries", 3],
-] as const;
-
-// Prices from the restaurant's public Justdial listing (see design doc).
-const SEED_DISHES = [
-  ["mutton-kothu", "Mutton Kothu Paratha", "kothu", "non", 210, 1, 1],
-  ["chicken-kothu", "Chicken Kothu Paratha", "kothu", "non", 195, 1, 2],
-  ["egg-kothu", "Egg Kothu Paratha", "kothu", "egg", 175, 1, 3],
-  ["veg-kothu", "Vegetable Kothu Paratha", "kothu", "veg", 160, 0, 4],
-  ["egg-paratha", "Egg Paratha", "paratha", "egg", 150, 0, 5],
-  ["bun-paratha", "Bun Paratha", "paratha", "veg", 70, 0, 6],
-  ["plain-biryani", "Plain Biryani", "rice", "veg", 155, 0, 7],
-  ["veg-korma", "Vegetable Korma", "rice", "veg", 150, 0, 8],
-  // TODO confirm: design shows veg, Justdial lists it as non-veg.
-  ["poondu-kozhambu", "Poondu Kozhambu", "rice", "veg", 150, 0, 9],
-  // Price unknown, so it shows on the homepage but can't be ordered yet.
-  ["keema-dosa", "Keema Dosa", null, "non", null, 1, 10],
-] as const;
-
 const SEED_BANNERS = [
-  ["Open till 2 AM, every night", "Hot kothu parathas long after the city shuts its kitchens.", "Order online", "/order", 1],
+  ["Open till 2 AM, every night", "Hot kothu parottas and dosas long after the city shuts its kitchens.", "Order online", "/order", 1],
   ["Served to your car", "Park outside on TTK Road and we bring your order to you.", "Start your order", "/order", 2],
 ] as const;
+
+/**
+ * Bump when MENU in menuData.ts should replace the menu in existing databases.
+ * Stored in SQLite's user_version. v2 = the restaurant's printed menu (Dec 2026).
+ */
+const MENU_VERSION = 2;
+
+/** Writes MENU into empty categories/dishes tables, keeping carried-over photos/descriptions. */
+function installMenu(db: DatabaseSync, carry: Map<string, { image: string | null; description: string }>) {
+  const cat = db.prepare("INSERT INTO categories (id, label, sort) VALUES (?, ?, ?)");
+  const dish = db.prepare(
+    "INSERT INTO dishes (id, name, category, diet, price, description, image, available, featured, sort) VALUES (?,?,?,?,?,?,?,1,?,?)",
+  );
+  const used = new Set<string>();
+  const uniqueId = (name: string) => {
+    let id = slugify(name);
+    for (let i = 2; used.has(id); i++) id = `${slugify(name)}-${i}`;
+    used.add(id);
+    return id;
+  };
+  MENU.forEach((c, ci) => {
+    const catId = slugify(c.label);
+    cat.run(catId, c.label, ci + 1);
+    c.dishes.forEach(([name, diet, price, description = ""], di) => {
+      const kept = carry.get(name);
+      dish.run(
+        uniqueId(name),
+        name,
+        catId,
+        diet,
+        price,
+        kept?.description || description,
+        kept?.image ?? null,
+        FEATURED.includes(name) ? 1 : 0,
+        (ci + 1) * 100 + di,
+      );
+    });
+  });
+}
+
+/** Seeds a new database, or swaps an older database's menu for the current MENU once. */
+function migrateMenu(db: DatabaseSync) {
+  const version = () => (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
+  if (version() >= MENU_VERSION) return;
+
+  db.exec("BEGIN IMMEDIATE"); // one process at a time
+  try {
+    if (version() >= MENU_VERSION) {
+      db.exec("ROLLBACK");
+      return;
+    }
+    const fresh = (db.prepare("SELECT COUNT(*) AS n FROM categories").get() as { n: number }).n === 0;
+    const carry = new Map<string, { image: string | null; description: string }>();
+    if (fresh) {
+      const b = db.prepare("INSERT INTO banners (title, subtitle, cta_label, cta_href, sort) VALUES (?, ?, ?, ?, ?)");
+      if ((db.prepare("SELECT COUNT(*) AS n FROM banners").get() as { n: number }).n === 0)
+        for (const row of SEED_BANNERS) b.run(...row);
+    } else {
+      // Keep photos/descriptions added to dishes that continue under a new name.
+      const old = db.prepare("SELECT id, image, description FROM dishes").all() as {
+        id: string;
+        image: string | null;
+        description: string;
+      }[];
+      for (const d of old) {
+        const to = CARRY_OVER[d.id];
+        if (to && (d.image || d.description)) carry.set(to, { image: d.image, description: d.description });
+      }
+      db.exec("DELETE FROM dishes; DELETE FROM categories;");
+    }
+    installMenu(db, carry);
+    db.exec(`PRAGMA user_version = ${MENU_VERSION}`);
+    db.exec("COMMIT");
+    if (!fresh) console.log(`[db] Menu updated to version ${MENU_VERSION} (${carry.size} photos/descriptions carried over).`);
+  } catch (e) {
+    db.exec("ROLLBACK");
+    throw e;
+  }
+}
 
 function open() {
   // Hosts like Hostinger replace the app folder on every deploy, so in production the
@@ -108,19 +166,7 @@ function open() {
   db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
   db.exec(SCHEMA);
 
-  const empty = (db.prepare("SELECT COUNT(*) AS n FROM categories").get() as { n: number }).n === 0;
-  if (empty) {
-    db.exec("BEGIN");
-    const c = db.prepare("INSERT INTO categories (id, label, sort) VALUES (?, ?, ?)");
-    for (const row of SEED_CATEGORIES) c.run(...row);
-    const d = db.prepare(
-      "INSERT INTO dishes (id, name, category, diet, price, featured, sort, description) VALUES (?, ?, ?, ?, ?, ?, ?, '')",
-    );
-    for (const row of SEED_DISHES) d.run(...row);
-    const b = db.prepare("INSERT INTO banners (title, subtitle, cta_label, cta_href, sort) VALUES (?, ?, ?, ?, ?)");
-    for (const row of SEED_BANNERS) b.run(...row);
-    db.exec("COMMIT");
-  }
+  migrateMenu(db);
   return db;
 }
 

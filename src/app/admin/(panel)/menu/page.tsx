@@ -35,8 +35,15 @@ export default function MenuAdminPage() {
         </div>
       </details>
 
-      <div className={styles.items}>
-        {dishes.map((d) => (
+      {[...categories.map((c) => ({ id: c.id as string | null, label: c.label })), { id: null, label: "No category (not on the Order page)" }]
+        .map((g) => ({ ...g, items: dishes.filter((d) => d.category === g.id) }))
+        .filter((g) => g.items.length > 0)
+        .map((g) => (
+      <section key={g.id ?? "none"} className={styles.items} aria-label={g.label}>
+        <h2 className={styles.h2} style={{ fontSize: 20, marginTop: 8 }}>
+          {g.label} <span className={styles.itemMeta}>({g.items.length})</span>
+        </h2>
+        {g.items.map((d) => (
           <details key={d.id} className={styles.item}>
             <summary className={styles.itemSummary}>
               <DishPhoto src={d.image} className={styles.thumb} />
@@ -77,7 +84,8 @@ export default function MenuAdminPage() {
             </div>
           </details>
         ))}
-      </div>
+      </section>
+        ))}
 
       <section className={styles.panel}>
         <div className={styles.panelHead}>
@@ -152,7 +160,7 @@ function DishForm({ dish, categories }: { dish?: Dish; categories: Category[] })
       )}
       <label className={styles.field}>
         Order in list
-        <input name="sort" type="number" step={1} defaultValue={dish?.sort ?? 99} />
+        <input name="sort" type="number" step={1} defaultValue={dish?.sort ?? 9999} />
       </label>
       <div className={`${styles.checks} ${styles.wide}`}>
         <label className={styles.check}>
