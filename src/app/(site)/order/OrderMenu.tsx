@@ -4,11 +4,12 @@ import Link from "next/link";
 import { useState } from "react";
 import { useCart } from "@/components/CartProvider";
 import { DishPhoto, FoodMark } from "@/components/ui";
+import { WhatsAppIcon } from "@/components/WhatsApp";
 import { DIET, type Category, type OrderableDish } from "@/lib/menu";
 import { track } from "@/lib/track";
 import styles from "./order.module.css";
 
-export function OrderMenu({ categories }: { categories: Category[] }) {
+export function OrderMenu({ categories, whatsapp = false }: { categories: Category[]; whatsapp?: boolean }) {
   const [cat, setCat] = useState("all");
   const { cart, change, priced, menu } = useCart();
 
@@ -40,6 +41,20 @@ export function OrderMenu({ categories }: { categories: Category[] }) {
           </span>
           <span className={styles.itemPrice}>₹{d.price}</span>
         </div>
+        {whatsapp && (
+          <a
+            href={`/order/${d.id}`}
+            className={styles.waBtn}
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label={`Order ${d.name} on WhatsApp`}
+            title="Order on WhatsApp"
+            data-track="whatsapp"
+            data-track-target={d.name}
+          >
+            <WhatsAppIcon size={22} />
+          </a>
+        )}
         {qty > 0 ? (
           <div className={styles.stepper}>
             <button type="button" aria-label={`Fewer ${d.name}`} onClick={() => change(d.id, -1)}>

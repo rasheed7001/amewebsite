@@ -1,10 +1,12 @@
 import Link from "next/link";
 import { Footer } from "@/components/Footer";
 import { BannerCarousel } from "@/components/BannerCarousel";
+import { WhatsAppButton } from "@/components/WhatsApp";
 import { AppLink, DishPhoto, FoodMark, Logo } from "@/components/ui";
 import { DIET, formatPrice } from "@/lib/menu";
 import { getFeaturedDishes, getLiveBanners } from "@/lib/repo";
 import { site } from "@/lib/site";
+import { whatsappChatUrl } from "@/lib/whatsapp/link";
 import styles from "./home.module.css";
 
 const highlights = [
@@ -24,6 +26,7 @@ const steps = [
 
 export default async function HomePage() {
   const [featured, banners] = await Promise.all([getFeaturedDishes(), getLiveBanners()]);
+  const wa = whatsappChatUrl();
   return (
     <>
       <header className="site-header site-header--home">
@@ -68,6 +71,7 @@ export default async function HomePage() {
               <Link href="/order" className="btn btn-primary btn-lg" data-track="cta_order" data-track-target="hero">
                 Order online
               </Link>
+              {wa && <WhatsAppButton href={wa} trackTarget="hero" className="btn btn-outline btn-lg" />}
               <a href="#visit" className="btn btn-outline btn-lg" data-track="directions" data-track-target="hero">
                 Get directions →
               </a>
@@ -139,9 +143,12 @@ export default async function HomePage() {
                   No app to download and no online payment. Order on this site and we take it from there.
                 </p>
               </div>
-              <Link href="/order" className="btn btn-primary btn-lg" data-track="cta_order" data-track-target="how-it-works">
-                Start your order →
-              </Link>
+              <div className={styles.row}>
+                <Link href="/order" className="btn btn-primary btn-lg" data-track="cta_order" data-track-target="how-it-works">
+                  Start your order →
+                </Link>
+                {wa && <WhatsAppButton href={wa} trackTarget="how-it-works" className="btn btn-outline btn-lg" />}
+              </div>
             </div>
             <ol className={styles.steps}>
               {steps.map((s, i) => (

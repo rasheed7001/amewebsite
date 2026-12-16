@@ -2,8 +2,10 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { CartButton } from "@/components/CartButton";
 import { AppLink, Logo } from "@/components/ui";
+import { WhatsAppButton } from "@/components/WhatsApp";
 import { getCategories } from "@/lib/repo";
 import { site } from "@/lib/site";
+import { whatsappChatUrl } from "@/lib/whatsapp/link";
 import { OrderMenu } from "./OrderMenu";
 import styles from "./order.module.css";
 
@@ -13,6 +15,7 @@ export const metadata: Metadata = {
 };
 
 export default async function OrderPage() {
+  const wa = whatsappChatUrl();
   return (
     <>
       <header className="site-header">
@@ -43,16 +46,17 @@ export default async function OrderPage() {
           </div>
           <div className={styles.apps}>
             <span className="subtle" style={{ fontSize: 13 }}>
-              Prefer a delivery app?
+              {wa ? "Prefer WhatsApp or a delivery app?" : "Prefer a delivery app?"}
             </span>
             <div className={styles.appsRow}>
+              {wa && <WhatsAppButton href={wa} trackTarget="order-page" className={`btn btn-outline ${styles.appBtn}`} />}
               <AppLink app="Swiggy" prefix="Order on " className={`btn btn-dashed ${styles.appBtn}`} />
               <AppLink app="Zomato" prefix="Order on " className={`btn btn-dashed ${styles.appBtn}`} />
             </div>
           </div>
         </section>
 
-        <OrderMenu categories={await getCategories()} />
+        <OrderMenu categories={await getCategories()} whatsapp={!!wa} />
       </main>
     </>
   );
