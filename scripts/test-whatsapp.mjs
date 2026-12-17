@@ -286,7 +286,7 @@ try {
   const batch = sent.filter((s) => s.path.endsWith("/items_batch")).at(-1)?.body;
   check("catalog sync with x-admin-key sends the menu", r.status === 200 && sync.sent === 115 && batch?.requests?.length === 115, JSON.stringify(sync));
   const soldOut = batch?.requests?.find((q) => q.data.id === sku)?.data;
-  check("catalog item format (price, image, out of stock)", soldOut?.price === "349.00 INR" && soldOut?.availability === "out of stock" && soldOut?.image_link?.endsWith("/logo.png") && soldOut?.inventory === 0, JSON.stringify(soldOut));
+  check("catalog item format (price, image, out of stock)", soldOut?.price === "349.00 INR" && soldOut?.availability === "out of stock" && /\/api\/catalog-image\/midnight-keema-dosa-mutton\?v=/.test(soldOut?.image_link ?? "") && soldOut?.inventory === 0, JSON.stringify(soldOut));
   r = await fetch(`${APP}/api/admin/whatsapp/conversations`, { headers: { "x-admin-key": ADMIN_KEY } });
   const conv = await r.json();
   check("conversations API lists the chat", conv.conversations?.[0]?.waId === CUSTOMER);

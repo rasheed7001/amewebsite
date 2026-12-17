@@ -8,7 +8,7 @@ import { graphRequest } from "./graph";
  * Keeps the Meta (WhatsApp) catalog in step with the menu, using the catalog
  * items_batch API. Each dish's id is its SKU / retailer_id, so the cart a
  * customer sends from WhatsApp maps straight back to our dishes.
- * Dishes without a photo use the restaurant logo (Meta requires an image).
+ * Dishes without a photo get a generated 1080×1080 card (/api/catalog-image).
  */
 
 const BATCH = 1000; // Meta accepts up to 5000 requests per call
@@ -24,7 +24,12 @@ function item(d: Dish) {
     condition: "new",
     price: `${(d.price ?? 0).toFixed(2)} ${c.currency}`,
     link: `${c.siteUrl}/order`,
-    image_link: d.image && /^https:\/\//.test(d.image) ? d.image : `${c.siteUrl}/logo.png`,
+    // Real photo if uploaded; otherwise a generated 1080×1080 card for this dish
+    // (Meta needs ≥500×500 and distinct images). ?v changes when the card would.
+    image_link:
+      d.image && /^https:\/\//.test(d.image)
+        ? d.image
+        : `${c.siteUrl}/api/catalog-image/${d.id}?v=${encodeURIComponent(`${d.price ?? ""}-${d.diet}-${d.name}`.slice(0, 80))}`,
     brand: c.businessName,
     ...(d.stock !== null ? { inventory: Math.max(0, d.stock) } : {}),
   };
