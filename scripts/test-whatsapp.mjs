@@ -35,6 +35,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /* ---------- mock Graph API ---------- */
 const sent = []; // { path, body }
 let outId = 0;
+let catalogBroken = false; // simulate "catalog not connected to this number"
 const mock = createServer((req, res) => {
   let data = "";
   req.on("data", (c) => (data += c));
@@ -45,6 +46,9 @@ const mock = createServer((req, res) => {
     res.setHeader("Content-Type", "application/json");
     if (!ok) return res.writeHead(401).end(JSON.stringify({ error: { message: "bad token", code: 190 } }));
     if (req.url.endsWith("/items_batch")) return res.end(JSON.stringify({ handles: ["handle-1"] }));
+    if (catalogBroken && ["catalog_message", "product_list"].includes(body.interactive?.type)) {
+      return res.writeHead(400).end(JSON.stringify({ error: { message: "Catalog not connected", code: 131009 } }));
+    }
     res.end(JSON.stringify(body.status === "read" ? { success: true } : { messages: [{ id: `wamid.OUT${++outId}` }] }));
   });
 });
@@ -165,10 +169,21 @@ try {
   check("second page of categories", rowIds(out[0]).length > 0);
 
   out = await pick("cat:dosa:0");
-  const dishRows = rowIds(out[0]);
-  check("dish list for Dosa", dishRows.some((id) => id.startsWith("dish:")), dishRows.join());
-  const titlesOk = (out[0]?.interactive?.action?.sections ?? []).every((s) => s.rows.every((x) => x.title.length <= 24 && (x.description ?? "").length <= 72));
-  check("list titles/descriptions within WhatsApp limits", titlesOk);
+  const pl = out[0]?.interactive;
+  check("with a catalog, a category opens a multi-select product list", pl?.type === "product_list" && pl.action.sections[0].product_items.length > 1 && pl.action.catalog_id === "900000000000001", JSON.stringify(pl)?.slice(0, 200));
+
+  catalogBroken = true; // like the live number today: catalog not connected yet
+  out = await say({ type: "interactive", interactive: { type: "list_reply", list_reply: { id: "cat:dosa:0", title: "Dosa" } } }, { expect: 2 });
+  const dl = out.at(-1);
+  const dishRows = rowIds(dl);
+  check("catalog failure falls back to a numbered dish list", dl?.interactive?.type === "list" && dishRows.some((id) => id.startsWith("dish:")), dishRows.join());
+  check("dish rows show their number", (dl?.interactive?.action?.sections?.[0]?.rows ?? []).filter((r) => r.id.startsWith("dish:")).every((r) => /^#\d+ · ₹/.test(r.description)));
+  check("list explains typing numbers", textOf(dl).includes("type numbers"));
+  const titlesOk = (dl?.interactive?.action?.sections ?? []).every((s) => s.rows.length <= 10 && s.rows.every((x) => x.title.length <= 24 && (x.description ?? "").length <= 72));
+  check("list rows within WhatsApp limits", titlesOk);
+  const before = messages().length;
+  await pick("cats:0");
+  check("after a catalog failure the bot doesn't keep retrying it", !messages().slice(before).some((m) => ["catalog_message", "product_list"].includes(m.body.interactive?.type)));
 
   const sku = "midnight-keema-dosa-mutton";
   await sb.from("dishes").update({ stock: 2 }).eq("business_id", BIZ).eq("id", sku);
@@ -177,6 +192,9 @@ try {
   check("low stock shown in footer", (out[0]?.interactive?.footer?.text ?? "").includes("Only 2 left"));
 
   out = await tap(`add:${sku}:2`, "Add 2");
+  check("after adding, back to the same category with a checkout row", out[0]?.interactive?.type === "list" && rowIds(out[0])[0] === "cart" && textOf(out[0]).includes("Added 2 × Midnight Keema Dosa (Mutton)"), JSON.stringify(out[0])?.slice(0, 300));
+  check("checkout row shows items and total", (out[0]?.interactive?.action?.sections?.[0]?.rows?.[0]?.description ?? "").includes("2 items · ₹763"));
+  out = await pick("cart", "View cart");
   check("cart shows the bill with GST and delivery", /2 × Midnight Keema Dosa \(Mutton\)\s+₹698/.test(textOf(out[0])) && textOf(out[0]).includes("GST (5%)  ₹35") && textOf(out[0]).includes("Delivery  ₹30") && textOf(out[0]).includes("Total  ₹763"), textOf(out[0]));
   check("cart buttons", buttonIds(out[0]).join() === "checkout,menu,clear");
 
@@ -212,6 +230,14 @@ try {
 
   out = await pick(`dish:${sku}`);
   check("sold-out dish can't be added", textOf(out[0]).includes("isn't available"));
+
+  console.log("Typed dish numbers");
+  out = await text("1 x 2, 3, 999");
+  check("typing numbers adds several dishes at once", textOf(out[0]).includes("2 × Midnight Keema Dosa (Chicken)") && textOf(out[0]).includes("Your cart") && buttonIds(out[0])[0] === "checkout", textOf(out[0]));
+  check("unknown numbers are reported", textOf(out[0]).includes("999"));
+  out = await text("999");
+  check("only unknown numbers → helpful message", textOf(out[0]).includes("couldn't find"));
+  await text("clear");
 
   console.log("WhatsApp catalog cart");
   out = await say({ type: "order", order: { catalog_id: "900000000000001", product_items: [

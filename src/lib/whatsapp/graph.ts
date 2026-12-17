@@ -104,6 +104,33 @@ export const sendCatalog = (to: string, text: string, thumbnailSku: string) =>
     },
   });
 
+/**
+ * Multi-product message: up to 30 dishes from the catalog in up to 10 sections.
+ * Customers can add several to WhatsApp's cart and send it in one go.
+ */
+export const sendProductList = (
+  to: string,
+  header: string,
+  text: string,
+  catalogId: string,
+  sections: { title: string; skus: string[] }[],
+) =>
+  send(to, {
+    type: "interactive",
+    interactive: {
+      type: "product_list",
+      header: { type: "text", text: clip(header, 60) },
+      body: { text: clip(text, 1024) },
+      action: {
+        catalog_id: catalogId,
+        sections: sections.slice(0, 10).map((s) => ({
+          title: clip(s.title, 24),
+          product_items: s.skus.map((id) => ({ product_retailer_id: id })),
+        })),
+      },
+    },
+  });
+
 /** Asks the customer to share a location pin. */
 export const sendLocationRequest = (to: string, text: string) =>
   send(to, {

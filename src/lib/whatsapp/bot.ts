@@ -185,7 +185,37 @@ const STATUS_LABEL: Record<OrderStatus, string> = {
 
 /* ---------- Conversation ---------- */
 
-const PAGE = 9; // list rows per page (WhatsApp allows 10; the 10th is "More")
+const PAGE = 8; // dish/category rows per list (WhatsApp allows 10: + "Checkout" and "More")
+
+// When the catalog can't be shown (not connected yet, under review), don't retry
+// on every tap: use lists for a while.
+let catalogDownUntil = 0;
+const catalogUsable = () => !!waConfig().catalogId && Date.now() > catalogDownUntil;
+const catalogFailed = () => (catalogDownUntil = Date.now() + 10 * 60_000);
+
+/**
+ * Dish numbers, in menu order (category order, then dish order). Customers can
+ * type "12x2, 15" to add several dishes at once.
+ */
+function numbered(dishes: OrderableDish[], cats: Category[]) {
+  const catSort = new Map(cats.map((c, i) => [c.id, i]));
+  const ordered = [...dishes].sort(
+    (a, b) => (catSort.get(a.category) ?? 999) - (catSort.get(b.category) ?? 999) || a.sort - b.sort || a.name.localeCompare(b.name),
+  );
+  const byNo = new Map(ordered.map((d, i) => [i + 1, d]));
+  const noOf = new Map(ordered.map((d, i) => [d.id, i + 1]));
+  return { byNo, noOf };
+}
+
+/** "12x2, 15 , 31 x 3" → [[12,2],[15,1],[31,3]]; null if the text isn't a list of numbers. */
+export function parseCodes(text: string): [number, number][] | null {
+  const t = text.toLowerCase().replace(/\s*[x×*]\s*/g, "x").trim();
+  if (!/^(#?\d{1,3}(x\d{1,2})?)([\s,;]+#?\d{1,3}(x\d{1,2})?)*$/.test(t)) return null;
+  return t.split(/[\s,;]+/).map((tok) => {
+    const [n, q] = tok.replace("#", "").split("x");
+    return [Number(n), q ? Number(q) : 1] as [number, number];
+  });
+}
 
 class Chat {
   private dishesCache: OrderableDish[] | null = null;
@@ -265,6 +295,8 @@ class Chat {
     if (/^(cancel|stop|clear|reset)$/.test(t)) return this.clearCart();
 
     if (this.c.state === "awaiting_address") return this.onAddressText(text);
+    const codes = parseCodes(text);
+    if (codes) return this.addByNumbers(codes);
     if (this.c.needsHuman) return; // let staff reply
 
     return this.welcome("Sorry, I didn't catch that. 🙂");
@@ -317,6 +349,7 @@ class Chat {
       prefix,
       `${hi}Welcome to *${cfg.businessName}* 🌙`,
       `Kothu parottas, dosas and Chettinad curries, ${site.hours.label}. Delivery with cash on delivery.`,
+      "Tip: you can add several dishes at once by typing their numbers from the menu, like *12x2, 15*.",
     ]
       .filter(Boolean)
       .join("\n\n");
@@ -329,7 +362,7 @@ class Chat {
 
   private async showMenu() {
     const cfg = waConfig();
-    if (cfg.catalogId) {
+    if (catalogUsable()) {
       const dishes = await this.dishes();
       const thumb = cfg.thumbnailSku || dishes.find((d) => d.featured)?.id || dishes[0]?.id || "";
       const r = await this.out(
@@ -338,6 +371,7 @@ class Chat {
         wa.sendCatalog(this.to, "Browse our menu, add dishes to your cart and tap *Send* to order. 🛒", thumb),
       );
       if (r.ok) return;
+      catalogFailed();
     }
     return this.showCategories(0); // no catalog connected (or it failed): use lists
   }
@@ -356,25 +390,63 @@ class Chat {
     }));
     if (withDishes.length > (page + 1) * PAGE) rows.push({ id: `cats:${page + 1}`, title: "More categories ›" });
     else if (page > 0) rows.push({ id: "cats:0", title: "‹ Back to start" });
-    return this.list(page ? "More categories:" : "What are you craving tonight? Pick a category:", "Categories", [
-      { title: "Menu", rows },
-    ]);
+    const checkout = await this.checkoutRow();
+    if (checkout) rows.unshift(checkout);
+    return this.list(
+      page ? "More categories:" : "What are you craving tonight? Pick a category.\n\nYou can add several dishes, then check out once.",
+      "Categories",
+      [{ title: "Menu", rows }],
+    );
   }
 
-  private async showDishes(categoryId: string, page: number) {
+  /** A "🛒 Checkout" row for lists when the cart has something in it. */
+  private async checkoutRow(): Promise<wa.ListRow | null> {
+    const p = price(this.cart, await this.dishes());
+    if (!p.lines.length) return null;
+    const n = p.lines.reduce((t, l) => t + l.qty, 0);
+    return { id: "cart", title: "🛒 View cart & checkout", description: `${n} item${n === 1 ? "" : "s"} · ${rupees(p.total)} incl. GST & delivery` };
+  }
+
+  private async showDishes(categoryId: string, page: number, prefix?: string) {
     const [cats, dishes] = await Promise.all([getCategories(), this.dishes()]);
     const cat = cats.find((c: Category) => c.id === categoryId);
     const ds = dishes.filter((d) => d.category === categoryId);
     if (!cat || !ds.length) return this.showCategories(0);
+
+    // With a working catalog: one message where several dishes can be ticked into the cart.
+    const cfg = waConfig();
+    if (catalogUsable() && page === 0 && !prefix) {
+      const r = await this.out(
+        "product_list",
+        `[product list] ${cat.label}`,
+        wa.sendProductList(this.to, cat.label, "Tap dishes to add them to your cart, then tap *Send* to order. 🛒", cfg.catalogId, [
+          { title: cat.label, skus: ds.slice(0, 30).map((d) => d.id) },
+        ]),
+      );
+      if (r.ok) return;
+      catalogFailed();
+    }
+
+    const { noOf } = numbered(dishes, cats);
     const slice = ds.slice(page * PAGE, page * PAGE + PAGE);
     const rows: wa.ListRow[] = slice.map((d) => ({
       id: `dish:${d.id}`,
       title: d.name,
-      description: `${rupees(d.price)} · ${DIET[d.diet].label}${d.name.length > 24 ? ` · ${d.name}` : ""}`,
+      description: `#${noOf.get(d.id)} · ${rupees(d.price)} · ${DIET[d.diet].label}${d.name.length > 24 ? ` · ${d.name}` : ""}`,
     }));
     if (ds.length > (page + 1) * PAGE) rows.push({ id: `cat:${categoryId}:${page + 1}`, title: "More dishes ›" });
     else rows.push({ id: "cats:0", title: "‹ All categories" });
-    return this.list(`*${cat.label}*: tap a dish to add it.`, "Dishes", [{ title: cat.label, rows }]);
+    const checkout = await this.checkoutRow();
+    if (checkout) rows.unshift(checkout);
+    const nos = slice.map((d) => noOf.get(d.id)!);
+    const body = [
+      prefix,
+      `*${cat.label}*: tap a dish to add it.`,
+      `Or type numbers to add several at once, e.g. *${nos[0]}x2, ${nos[1] ?? nos[0]}*`,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+    return this.list(body, "Dishes", [{ title: cat.label, rows }]);
   }
 
   private async showDish(sku: string) {
@@ -401,11 +473,40 @@ class Chat {
     const max = Math.min(MAX_QTY, dish.stock ?? MAX_QTY);
     cart[sku] = Math.min((cart[sku] ?? 0) + qty, max);
     await this.save({ data: { ...this.data, cart }, state: "idle" });
-    return this.showCart(`Added ${qty} × ${dish.name}.`);
+    // Straight back to the same category so the next dish is one tap away.
+    return this.showDishes(dish.category, 0, `✅ Added ${qty} × ${dish.name}.`);
+  }
+
+  private async addByNumbers(codes: [number, number][]) {
+    const [cats, dishes] = await Promise.all([getCategories(), this.dishes()]);
+    const { byNo } = numbered(dishes, cats);
+    const cart = this.cart;
+    const added: string[] = [];
+    const unknown: number[] = [];
+    for (const [no, qty] of codes) {
+      const d = byNo.get(no);
+      if (!d || qty < 1) {
+        unknown.push(no);
+        continue;
+      }
+      const max = Math.min(MAX_QTY, d.stock ?? MAX_QTY);
+      cart[d.id] = Math.min((cart[d.id] ?? 0) + qty, max);
+      added.push(`${qty} × ${d.name}`);
+    }
+    if (!added.length) {
+      return this.buttons(`I couldn't find dish number${unknown.length > 1 ? "s" : ""} ${unknown.join(", ")}. Check the numbers in the menu list.`, [
+        { id: "menu", title: "View menu" },
+      ]);
+    }
+    await this.save({ data: { ...this.data, cart }, state: "idle" });
+    const note = unknown.length ? `\n_No dish with number ${unknown.join(", ")}, skipped._` : "";
+    return this.showCart(`✅ Added ${added.join(", ")}.${note}`);
   }
 
   private async onCatalogCart(items: { product_retailer_id: string; quantity: number | string }[]) {
-    const cart: Record<string, number> = {};
+    // WhatsApp's cart holds the full quantity for each dish it contains; keep
+    // anything else already added through the lists.
+    const cart: Record<string, number> = this.cart;
     for (const i of items) {
       const q = Math.round(Number(i.quantity));
       if (i.product_retailer_id && q > 0) cart[i.product_retailer_id] = Math.min(q, MAX_QTY);
