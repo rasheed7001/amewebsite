@@ -27,6 +27,7 @@ const steps = [
 export default async function HomePage() {
   const [featured, banners] = await Promise.all([getFeaturedDishes(), getLiveBanners()]);
   const wa = whatsappChatUrl();
+  const waOrder = whatsappChatUrl("order"); // the QR code below opens this same chat
   return (
     <>
       <header className="site-header site-header--home">
@@ -149,6 +150,16 @@ export default async function HomePage() {
                 </Link>
                 {wa && <WhatsAppButton href={wa} trackTarget="how-it-works" className="btn btn-outline btn-lg" />}
               </div>
+              {waOrder && (
+                <a href={waOrder} className={styles.qrCard} target="_blank" rel="noopener noreferrer" data-track="whatsapp" data-track-target="qr">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img src="/images/whatsapp-qr.svg" alt="QR code: order on WhatsApp" width={132} height={132} className={styles.qrImg} />
+                  <span className={styles.qrText}>
+                    <strong>Scan to order on WhatsApp</strong>
+                    <span className="muted">Point your phone camera here. WhatsApp opens and our bot sends you the menu.</span>
+                  </span>
+                </a>
+              )}
             </div>
             <ol className={styles.steps}>
               {steps.map((s, i) => (
