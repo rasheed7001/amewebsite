@@ -9,7 +9,7 @@ export const dynamic = "force-dynamic";
 
 /**
  * Where Razorpay sends the customer after a payment link. A valid signature
- * lets us confirm right away; the webhook does the same, so either is enough.
+ * lets us record the payment right away; the webhook does the same, so either is enough.
  */
 export default async function PaidPage({ searchParams }: { searchParams: Promise<Record<string, string | undefined>> }) {
   const sp = await searchParams;
@@ -38,10 +38,10 @@ export default async function PaidPage({ searchParams }: { searchParams: Promise
       <div className={styles.tick} aria-hidden>
         {paid ? "✓" : "…"}
       </div>
-      <h1 className={styles.centerTitle}>{paid ? `Paid! Order ${number} confirmed` : "Checking your payment"}</h1>
+      <h1 className={styles.centerTitle}>{paid ? `Paid! Order ${number} received` : "Checking your payment"}</h1>
       <p className={styles.muted}>
         {paid
-          ? "Thank you. We've sent the details to your WhatsApp and will message you when it's on the way."
+          ? "Thank you. The restaurant will confirm your order shortly, and we'll message you on WhatsApp as soon as they do."
           : "If you completed the payment, you'll get a confirmation on WhatsApp in a minute. If not, the order stays unpaid and nothing is charged."}
       </p>
       {wa && (

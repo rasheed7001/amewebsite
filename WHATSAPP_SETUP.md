@@ -17,20 +17,20 @@ Customer ──WhatsApp──► Meta Cloud API ──webhook──► https://a
 ```
 
 Conversation:
-1. **Hi** → welcome with *View menu / My orders / Help*.
-2. **View menu** → the WhatsApp catalog (if connected), else category and dish lists.
+1. **Hi** (or anything the bot doesn't recognise) → ONE welcome message: logo (`public/images/logo-whatsapp.png`), greeting and a **🛍️ Order Now** button to the mini shop. Within 30 minutes of a welcome, a greeting or unknown text gets a one-line reminder instead (`wa_customers.last_welcome_at`).
+2. **menu** → category list, then dish lists (or WhatsApp product lists once the catalog works).
 3. Dish → *Add 1 / 2 / 3* (capped by stock) → cart with the bill:
    subtotal + 5% GST + `DELIVERY_CHARGE` = total.
 4. **Checkout** → saved address, or a location pin plus door number, or a typed address.
-5. Summary → **Confirm · Cash** → order created and confirmed (stock reduced), and the customer gets the order number.
+5. Summary → **Confirm · Cash** → order created as **pending**, and the customer gets "Order received, waiting for the restaurant to confirm". When staff set it to **confirmed** in Admin → Orders, stock is reduced and the customer gets the full confirmation.
 6. **status** shows their last 3 orders. **help** flags the chat for staff, and the bot goes quiet until staff click *Mark handled*.
 7. When staff change an order's status in Admin → Orders, the customer is told on WhatsApp: confirmed, on the way (with tracking link), delivered or cancelled.
 
-**Mini shop.** With the welcome message and the menu, the bot also sends a **🛍️ Order Now** button that opens `https://ame.nextaiq.in/m/<token>`: a phone ordering page with categories, search, a cart and checkout. The link is personal, works for 2 hours and places one order (table `wa_links`, which stores only a hash of the token; migration `0003_mini_shop.sql`). Shop orders appear in Admin → Orders as "WhatsApp mini shop" and get the same WhatsApp confirmation and status messages. An old or used link shows "Link expired" with a WhatsApp button.
+**Mini shop.** The welcome's **🛍️ Order Now** button opens `https://ame.nextaiq.in/m/<token>`: a phone ordering page with categories, search, a cart and checkout. The link is personal, works for 2 hours and places one order (table `wa_links`, migrations `0003` and `0004`). A still-valid link is reused; links are HMAC(`LINK_SECRET`, nonce), so the database alone can't rebuild one. Shop orders appear in Admin → Orders as "WhatsApp mini shop" and get the same WhatsApp confirmation and status messages. An old or used link shows "Link expired" with a WhatsApp button.
 
 **Turning on online payment later:** set `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` and `RAZORPAY_WEBHOOK_SECRET` in hPanel, and in the Razorpay dashboard add the webhook `https://ame.nextaiq.in/api/payments/razorpay/webhook` with the same secret and the events `payment_link.paid`, `payment_link.expired`, `payment_link.cancelled`.
 
-Words the bot understands: *hi, menu, cart, checkout, status, help, cancel*.
+Words the bot understands (any case, punctuation and emoji ignored, also as quoted replies and button titles): *hi / hello / vanakkam*, *order / shop / link / new link* (always resends the welcome), *menu / categories*, *status / track / my order*, *help / agent / support / call me*, *cart*, *checkout*, *cancel*. While the bot waits for an address or a payment choice, only a message that is exactly a keyword counts as one.
 The website link `/order/<dish-id>` opens WhatsApp with that dish ready to add.
 
 ## 1. Meta setup (once)

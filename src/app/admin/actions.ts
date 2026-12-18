@@ -289,6 +289,8 @@ export async function updateOrderAction(_prev: ActionState, form: FormData): Pro
     // Confirming goes through the database function so stock is reduced exactly once.
     if (status === "confirmed" && order.status === "pending") {
       await confirmOrder(order.id, paid ? "paid" : undefined);
+      const ids = order.items.map((i) => i.dish_id);
+      if (ids.length) after(() => syncCatalogQuietly({ ids })); // WhatsApp catalog shows the new stock
     }
     const updated = await updateOrder(order.id, {
       status,

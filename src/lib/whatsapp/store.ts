@@ -21,6 +21,7 @@ export interface Customer {
   savedLocation: StateData["location"];
   needsHuman: boolean;
   lastInboundAt: string | null;
+  lastWelcomeAt: string | null;
 }
 
 type Row = Record<string, unknown>;
@@ -35,6 +36,7 @@ const toCustomer = (r: Row): Customer => ({
   savedLocation: (r.saved_location as StateData["location"]) ?? null,
   needsHuman: Boolean(r.needs_human),
   lastInboundAt: (r.last_inbound_at as string) ?? null,
+  lastWelcomeAt: (r.last_welcome_at as string) ?? null,
 });
 
 /** Finds or creates the customer, refreshing their name and last-message time. */
@@ -71,7 +73,7 @@ export async function getCustomer(id: number): Promise<Customer | null> {
 
 export async function saveCustomer(
   id: number,
-  patch: Partial<{ state: BotState; data: StateData; savedAddress: string | null; savedLocation: StateData["location"]; needsHuman: boolean }>,
+  patch: Partial<{ state: BotState; data: StateData; savedAddress: string | null; savedLocation: StateData["location"]; needsHuman: boolean; lastWelcomeAt: string | null }>,
 ) {
   const row: Row = { updated_at: new Date().toISOString() };
   if (patch.state !== undefined) row.state = patch.state;
@@ -79,6 +81,7 @@ export async function saveCustomer(
   if (patch.savedAddress !== undefined) row.saved_address = patch.savedAddress;
   if (patch.savedLocation !== undefined) row.saved_location = patch.savedLocation;
   if (patch.needsHuman !== undefined) row.needs_human = patch.needsHuman;
+  if (patch.lastWelcomeAt !== undefined) row.last_welcome_at = patch.lastWelcomeAt;
   must(await sb().from("wa_customers").update(row).eq("id", id), "Saving conversation");
 }
 

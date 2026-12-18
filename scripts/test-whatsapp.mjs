@@ -136,19 +136,19 @@ try {
       body: raw,
     });
   }
-  const envelope = (message) => ({
+  const envelope = (message, name = "Test Customer") => ({
     object: "whatsapp_business_account",
     entry: [{ id: "waba", changes: [{ field: "messages", value: {
       messaging_product: "whatsapp",
       metadata: { display_phone_number: "919800000000", phone_number_id: PHONE_ID },
-      contacts: [{ wa_id: CUSTOMER, profile: { name: "Test Customer" } }],
+      contacts: [{ wa_id: CUSTOMER, ...(name ? { profile: { name } } : {}) }],
       messages: [{ from: CUSTOMER, timestamp: String(Math.floor(Date.now() / 1000)), ...message }],
     } }] }],
   });
   /** Sends a message and waits for the bot's reply (or `expect` replies). */
-  async function say(message, { id, expect = 1 } = {}) {
+  async function say(message, { id, expect = 1, name } = {}) {
     const before = messages().length;
-    const res = await post(envelope({ id: id ?? `wamid.TEST${RUN}${++msgN}`, ...message }));
+    const res = await post(envelope({ id: id ?? `wamid.TEST${RUN}${++msgN}`, ...message }, name));
     if (res.status !== 200) throw new Error(`webhook answered ${res.status}`);
     for (let i = 0; i < 40 && messages().length < before + expect; i++) await sleep(150);
     await sleep(expect === 0 ? 1500 : 100);
@@ -170,15 +170,50 @@ try {
   check("missing signature is refused (401)", r.status === 401);
 
   console.log("Conversation");
-  let out = await say({ type: "text", text: { body: "hi" } }, { expect: 2 });
-  check("greeting gets the welcome buttons", buttonIds(out[0]).join() === "menu,orders,help", JSON.stringify(out[0]));
-  check("welcome uses the customer's name", textOf(out[0]).includes("Hi Test!"));
+  const links = async () => (await sb.from("wa_links").select("token_hash, expires_at, used_at").eq("business_id", BIZ)).data ?? [];
+  const ctaUrl = (b) => b?.interactive?.action?.parameters?.url ?? "";
+  let out = await say({ type: "text", text: { body: "hi" } });
+  await sleep(600); // anything extra would arrive now
+  const w = out[0]?.interactive;
+  check("'hi' → exactly one message", out.length === 1 && messages().length === 1, String(messages().length));
+  check("…a cta_url with the logo image header", w?.type === "cta_url" && w.header?.type === "image" && w.header.image.link === `${APP}/images/logo-whatsapp.png`, JSON.stringify(w)?.slice(0, 300));
+  check("…greets by first name", textOf(out[0]).startsWith("Hi Test! 👋 Welcome to *") && textOf(out[0]).includes("Tap *Order Now*"), textOf(out[0]));
+  check("…footer and 🛍️ Order Now button to /m/<token>", w?.footer?.text === "Reply MENU to order in chat · HELP for support" && w.action.parameters.display_text === "🛍️ Order Now" && new RegExp(`^${APP}/m/[A-Za-z0-9_-]{20,}$`).test(ctaUrl(out[0])), JSON.stringify(w?.action));
   check("bot marks the message read", sent.some((s) => s.body.status === "read"));
   check("Graph calls use the bearer token", sent.every((s) => s.ok));
-  check("welcome also sends the 🛍️ Order Now shop link", out[1]?.interactive?.type === "cta_url" && out[1].interactive.action.parameters.display_text === "🛍️ Order Now" && /\/m\/[A-Za-z0-9_-]{20,}$/.test(out[1].interactive.action.parameters.url), JSON.stringify(out[1])?.slice(0, 200));
+  const firstUrl = ctaUrl(out[0]);
+  let page0 = await (await fetch(firstUrl)).text();
+  check("the welcome link opens the shop", page0.includes("Idly (1 Pc)"));
+  const nLinks = (await links()).length;
 
-  out = await say({ type: "interactive", interactive: { type: "button_reply", button_reply: { id: "menu", title: "View menu" } } }, { expect: 2 });
-  check("menu sends the shop link and keeps the menu", out[0]?.interactive?.type === "cta_url" && out[1]?.interactive?.type === "catalog_message");
+  out = await text("hello!!");
+  check("'hello' again within 30 min → only the short line", out.length === 1 && textOf(out[0]) === "Tap 🛍️ Order Now above, or reply MENU to order in chat.", textOf(out[0]));
+  check("…and no new token", (await links()).length === nLinks);
+  out = await text("asdf qwerty");
+  check("unknown text within 30 min → the short line too", textOf(out[0]).startsWith("Tap 🛍️ Order Now above"));
+
+  out = await text("Order now 🛍️");
+  check("'order' within 30 min → the full welcome again", out.length === 1 && out[0]?.interactive?.type === "cta_url");
+  check("…reusing the still-valid link (no new token)", ctaUrl(out[0]) === firstUrl && (await links()).length === nLinks);
+  await sb.from("wa_links").update({ expires_at: new Date(Date.now() + 5 * 60_000).toISOString() }).eq("business_id", BIZ); // nearly expired
+  out = await text("new link");
+  check("'new link' with an (almost) expired link → a fresh token", ctaUrl(out[0]) !== firstUrl && /\/m\/[A-Za-z0-9_-]{20,}$/.test(ctaUrl(out[0])) && (await links()).length === nLinks + 1);
+
+  await sb.from("wa_customers").update({ last_welcome_at: null }).eq("business_id", BIZ);
+  out = await text("can i get some food");
+  check("unknown text → the welcome, never 'Sorry, I didn't catch that'", out.length === 1 && out[0]?.interactive?.type === "cta_url" && !messages().some((m) => textOf(m.body).includes("didn't catch")));
+  await sb.from("wa_customers").update({ last_welcome_at: null, name: null }).eq("business_id", BIZ);
+  out = await say({ type: "text", text: { body: "hii" } }, { name: null });
+  check("greeting after 30 min, no profile name → 'Hi there! 👋' welcome", out[0]?.interactive?.type === "cta_url" && textOf(out[0]).startsWith("Hi there! 👋 Welcome"), textOf(out[0]));
+
+  out = await say({ type: "text", text: { body: "View menu" }, context: { from: "919800000000", id: "wamid.EARLIER" } });
+  check("'View menu' as a quoted reply → category list (≤10 rows), one message", out.length === 1 && out[0]?.interactive?.type === "list" && rowIds(out[0]).length <= 10, JSON.stringify(out[0])?.slice(0, 200));
+  out = await tap("menu", "View menu");
+  check("'View menu' button → category list", out.length === 1 && out[0]?.interactive?.type === "list");
+  out = await tap("old-template-button", "Track my order");
+  check("an unknown button is matched by its title ('Track my order' → status)", textOf(out[0]).toLowerCase().includes("order"), textOf(out[0]));
+  out = await say({ type: "sticker", sticker: { id: "x" } });
+  check("a sticker gets one reply, not an error", out.length === 1);
 
   out = await pick("cats:0");
   const cats = rowIds(out[0]);
@@ -230,21 +265,24 @@ try {
   out = await text("Flat 4B, near the park");
   check("summary shows address and COD button", textOf(out[0]).includes("Flat 4B, near the park, Test Towers, TTK Road, Alwarpet") && buttonIds(out[0]).join() === "pay_online,pay_cod,cancel", textOf(out[0]) + buttonIds(out[0]).join());
 
+  out = await text("hello is this ok");
+  check("while waiting for the payment choice, other text re-shows the payment buttons", out.length === 1 && buttonIds(out[0]).includes("pay_cod") && textOf(out[0]).includes("Please confirm your order"));
   out = await tap("pay_cod", "Confirm · Cash");
   const confirmText = textOf(out[0]);
   const number = confirmText.match(/WT-\d{5}/)?.[0];
-  check("order confirmed with an order number", !!number && confirmText.includes("₹763"), confirmText);
+  check("order received with an order number, waiting for the restaurant", !!number && confirmText.includes("₹763") && confirmText.includes("received") && confirmText.includes("Waiting for the restaurant"), confirmText);
   out = await tap("pay_cod", "Confirm · Cash");
-  check("a second tap does not place a duplicate order", !textOf(out[0]).includes("confirmed!"));
+  check("a second tap does not place a duplicate order", !textOf(out[0]).includes("received!"));
 
   const { data: orders } = await sb.from("orders").select("*, order_items(*)").eq("business_id", BIZ);
   check("exactly one order in the database", orders?.length === 1, String(orders?.length));
   const o = orders?.[0] ?? {};
-  check("order: whatsapp / cod / confirmed / unpaid", o.source === "whatsapp" && o.payment === "cod" && o.status === "confirmed" && o.payment_status === "unpaid");
+  check("order: whatsapp / cod / pending / unpaid", o.source === "whatsapp" && o.payment === "cod" && o.status === "pending" && o.payment_status === "unpaid");
   check("order totals 698 + 35 + 30 = 763", o.subtotal === 698 && o.tax === 35 && o.delivery_charge === 30 && o.total === 763);
   check("order has customer, phone and location", o.customer_id && o.phone === `+${CUSTOMER}` && o.details?.location?.latitude === 13.03);
   const { data: dish } = await sb.from("dishes").select("stock").eq("business_id", BIZ).eq("id", sku).single();
-  check("stock reduced from 2 to 0", dish?.stock === 0, String(dish?.stock));
+  check("stock not reduced until the restaurant confirms (still 2)", dish?.stock === 2, String(dish?.stock));
+  await sb.from("dishes").update({ stock: 0 }).eq("business_id", BIZ).eq("id", sku); // as if confirmed
 
   out = await pick(`dish:${sku}`);
   check("sold-out dish can't be added", textOf(out[0]).includes("isn't available"));
@@ -272,7 +310,7 @@ try {
   out = await text("Hi! I'd like to order Mutton Kothu Parotta [mutton-kothu-parotta]");
   check("website link message opens that dish", buttonIds(out[0])[0] === "add:mutton-kothu-parotta:1");
   out = await text("status");
-  check("status lists the order", textOf(out[0]).includes(number ?? "WT-") && textOf(out[0]).includes("Confirmed"));
+  check("status lists the order", textOf(out[0]).includes(number ?? "WT-") && textOf(out[0]).includes("Received"));
   out = await text("help");
   const { data: cust } = await sb.from("wa_customers").select("id, needs_human, name, saved_address").eq("business_id", BIZ).single();
   check("help flags the chat for a person", cust?.needs_human === true && textOf(out[0]).includes("team"));
@@ -285,13 +323,13 @@ try {
 
   console.log("Mini shop (/m/<token>)");
   const shopLink = async () => {
-    const o = await say({ type: "text", text: { body: "menu" } }, { expect: 2 });
+    const o = await say({ type: "text", text: { body: "order" } });
     const url = o.find((m) => m?.interactive?.type === "cta_url")?.interactive.action.parameters.url ?? "";
     return url.split("/m/")[1] ?? "";
   };
   await text("menu"); // drain: the 'help' state from earlier is fine; keywords still work
   let token = await shopLink();
-  check("menu gives a fresh one-time shop token", token.length >= 20);
+  check("'order' gives a one-time shop token", token.length >= 20);
   let page = await (await fetch(`${APP}/m/${token}`)).text();
   check("shop page lists dishes, categories and the saved address", page.includes("Idly (1 Pc)") && page.includes("Chicken Kothu Parotta") && page.includes("Flat 4B"), page.slice(0, 200));
   check("shop page is not indexed", page.includes('content="noindex'));
@@ -323,9 +361,9 @@ try {
   j = await r.json();
   check("COD order placed from the shop", r.status === 200 && /^WT-\d{5}$/.test(j.orderNumber) && j.total === 288 && !j.payUrl, JSON.stringify(j));
   for (let i = 0; i < 30 && !messages().slice(n0).some((m) => textOf(m.body).includes(j.orderNumber)); i++) await sleep(150);
-  check("WhatsApp confirmation sent for the shop order", messages().slice(n0).some((m) => textOf(m.body).includes(`Order ${j.orderNumber} confirmed!`) && textOf(m.body).includes("cash")));
+  check("WhatsApp 'order received' sent for the shop order", messages().slice(n0).some((m) => textOf(m.body).includes(`Order ${j.orderNumber} received!`) && textOf(m.body).includes("Cash on delivery")));
   let { data: so } = await sb.from("orders").select("*, order_items(*)").eq("business_id", BIZ).eq("number", j.orderNumber).single();
-  check("order saved: source web_whatsapp, confirmed, COD, 246 + 12 + 30 = 288", so.source === "web_whatsapp" && so.status === "confirmed" && so.payment === "cod" && so.subtotal === 246 && so.tax === 12 && so.delivery_charge === 30 && so.total === 288 && so.order_items.length === 2 && so.details.note === "extra chutney");
+  check("order saved: source web_whatsapp, pending, COD, 246 + 12 + 30 = 288", so.source === "web_whatsapp" && so.status === "pending" && so.payment === "cod" && so.subtotal === 246 && so.tax === 12 && so.delivery_charge === 30 && so.total === 288 && so.order_items.length === 2 && so.details.note === "extra chutney");
   r = await order({ cart: { "idly-1-pc": 1 }, address: { saved: true }, payment: "cod" });
   check("the same link can't order twice (410)", r.status === 410);
   page = await (await fetch(`${APP}/m/${token}`)).text();
@@ -360,9 +398,9 @@ try {
   n0 = messages().length;
   r = await rzpHook(paidEvent(so.payment_link_id, so.total * 100));
   ({ data: so2 } = await sb.from("orders").select("status,payment_status,details").eq("id", so.id).single());
-  check("paid webhook → confirmed + paid", r.status === 200 && so2.status === "confirmed" && so2.payment_status === "paid" && so2.details.razorpay_payment_id === "pay_TEST1");
+  check("paid webhook → paid, still pending for the restaurant", r.status === 200 && so2.status === "pending" && so2.payment_status === "paid" && so2.details.razorpay_payment_id === "pay_TEST1");
   for (let i = 0; i < 30 && messages().length === n0; i++) await sleep(150);
-  check("paid → WhatsApp confirmation says paid online", messages().slice(n0).some((m) => textOf(m.body).includes(`Order ${j.orderNumber} confirmed!`) && textOf(m.body).includes("Paid online")));
+  check("paid → WhatsApp 'order received' says paid online", messages().slice(n0).some((m) => textOf(m.body).includes(`Order ${j.orderNumber} received!`) && textOf(m.body).includes("Paid online")));
   n0 = messages().length;
   await rzpHook(paidEvent(so.payment_link_id, so.total * 100));
   await sleep(800);
@@ -380,7 +418,7 @@ try {
   const sig = createHmac("sha256", RZP_SECRET).update(`${cb.razorpay_payment_link_id}|${cb.razorpay_payment_link_reference_id}|paid|${cb.razorpay_payment_id}`).digest("hex");
   page = await (await fetch(`${APP}/m/paid?${new URLSearchParams({ ...cb, razorpay_signature: sig })}`)).text();
   ({ data: so2 } = await sb.from("orders").select("status,payment_status").eq("id", so.id).single());
-  check("signed redirect back from Razorpay confirms the order", page.includes(`Order ${so.number} confirmed`) && so2.status === "confirmed" && so2.payment_status === "paid");
+  check("signed redirect back from Razorpay records the payment", page.includes(`Order ${so.number} received`) && so2.status === "pending" && so2.payment_status === "paid");
 
   token = await shopLink();
   r = await order({ cart: { "idly-1-pc": 1 }, address: { saved: true }, payment: "online" });

@@ -1,8 +1,7 @@
 import "server-only";
 import { GST_RATE } from "../order";
 import { createPaymentLink, razorpayEnabled } from "../payments/razorpay";
-import { confirmOrder, createOrder, getOrderByPaymentLink, updateOrder, type OrderSource, type StoredOrder } from "../repo";
-import { syncCatalogQuietly } from "./catalog";
+import { createOrder, getOrderByPaymentLink, updateOrder, type OrderSource, type StoredOrder } from "../repo";
 import { waConfig } from "./config";
 import * as wa from "./graph";
 import { getCustomer, logMessage, saveCustomer, type Customer, type StateData } from "./store";
@@ -12,10 +11,14 @@ import { getCustomer, logMessage, saveCustomer, type Customer, type StateData } 
  * (source "whatsapp") and the mini shop (source "web_whatsapp").
  * Prices, availability and stock are always re-checked in the database.
  *
- *  COD    → order confirmed at once (stock reduced) → confirmation message.
- *  Online → order pending → Razorpay payment link sent on WhatsApp →
- *           webhook (or the customer's redirect) marks it paid → confirmed →
- *           confirmation message. Expired/cancelled links cancel the order.
+ *  Every order starts as "pending" and the customer is told it was received.
+ *  The restaurant confirms it in Admin → Orders (stock is reduced then), and
+ *  the customer gets the confirmation message (sendConfirmation).
+ *
+ *  COD    → pending → "order received" message.
+ *  Online → pending → Razorpay payment link sent on WhatsApp → webhook (or the
+ *           customer's redirect) marks it paid, still pending → "order received,
+ *           paid" message. Expired/cancelled links cancel the unpaid order.
  */
 
 export type Payment = "cod" | "online";
@@ -82,10 +85,8 @@ export async function placeCustomerOrder(input: {
   await saveCustomer(c.id, { state: "idle", data: { cart: {} }, savedAddress: input.address, savedLocation: input.location ?? c.savedLocation });
 
   if (input.payment === "cod") {
-    const confirmed = (await confirmOrder(order.id)) ?? order;
-    afterStockChange(confirmed);
-    await sendConfirmation(c, confirmed);
-    return { ok: true, order: confirmed };
+    await sendReceived(c, order);
+    return { ok: true, order };
   }
 
   // Online: payment link, sent on WhatsApp too.
@@ -121,11 +122,31 @@ export async function placeCustomerOrder(input: {
   return { ok: true, order: pending, payUrl: link.shortUrl };
 }
 
-function afterStockChange(o: StoredOrder) {
-  const ids = o.items.map((i) => i.dish_id);
-  if (ids.length) void syncCatalogQuietly({ ids }); // catalog shows the new stock
+/** Sent when the order is placed (or paid online): waiting for the restaurant. */
+export async function sendReceived(c: Customer, o: StoredOrder) {
+  const paid = o.paymentStatus === "paid";
+  const text = [
+    `🧾 *Order ${o.number} received!*`,
+    "",
+    orderBill(o),
+    "",
+    `📍 ${o.address}`,
+    paid ? `💳 Paid online: ${rupees(o.total)}. Thank you!` : `💵 Cash on delivery: ${rupees(o.total)}`,
+    "",
+    "⏳ Waiting for the restaurant to confirm. We'll message you here as soon as it's confirmed.",
+  ].join("\n");
+  await out(
+    c,
+    "buttons",
+    text,
+    wa.sendButtons(c.waId, text, [
+      { id: "orders", title: "Track order" },
+      { id: "menu", title: "Order more" },
+    ]),
+  );
 }
 
+/** Sent when the restaurant confirms the order in the admin. */
 export async function sendConfirmation(c: Customer, o: StoredOrder) {
   const paid = o.paymentStatus === "paid";
   const text = [
@@ -164,14 +185,13 @@ export async function markOrderPaid(linkId: string, info: { paymentId?: string; 
     console.error(`[payments] ${order.number} was paid after being cancelled; refund or restore it manually.`);
     return { ok: true as const, order, already: false };
   }
-  await updateOrder(order.id, { details: { ...order.details, razorpay_payment_id: info.paymentId ?? null } });
-  const confirmed = (await confirmOrder(order.id, "paid")) ?? order;
-  afterStockChange(confirmed);
-  if (confirmed.customerId) {
-    const c = await getCustomer(confirmed.customerId);
-    if (c) await sendConfirmation(c, confirmed);
+  // Paid, but it still waits for the restaurant to confirm it.
+  const paid = (await updateOrder(order.id, { payment_status: "paid", details: { ...order.details, razorpay_payment_id: info.paymentId ?? null } })) ?? order;
+  if (paid.customerId) {
+    const c = await getCustomer(paid.customerId);
+    if (c) await sendReceived(c, paid);
   }
-  return { ok: true as const, order: confirmed, already: false };
+  return { ok: true as const, order: paid, already: false };
 }
 
 /** Link expired or was cancelled before payment: cancel the pending order and tell the customer. */

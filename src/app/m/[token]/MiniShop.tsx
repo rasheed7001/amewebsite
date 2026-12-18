@@ -153,10 +153,10 @@ export function MiniShop(props: {
         <div className={styles.tick} aria-hidden>
           ✓
         </div>
-        <h1 className={styles.centerTitle}>Order {done.number} confirmed</h1>
+        <h1 className={styles.centerTitle}>Order {done.number} received</h1>
         <p className={styles.muted}>
-          Total {rupees(done.total)}, cash on delivery. We&apos;ve sent the details to your WhatsApp and will message you when
-          it&apos;s on the way.
+          Total {rupees(done.total)}, cash on delivery. The restaurant will confirm it shortly, and we&apos;ll message you
+          on WhatsApp as soon as they do.
         </p>
         {props.whatsappUrl && (
           <a href={props.whatsappUrl} className={styles.primaryBtn}>

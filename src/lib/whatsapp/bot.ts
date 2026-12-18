@@ -12,8 +12,8 @@ import {
 import { site } from "../site";
 import { waConfig } from "./config";
 import * as wa from "./graph";
-import { LINK_HOURS, issueLink } from "./links";
-import { paymentOptions, placeCustomerOrder, type Payment } from "./orders";
+import { currentOrNewLink } from "./links";
+import { paymentOptions, placeCustomerOrder, sendConfirmation, type Payment } from "./orders";
 import {
   firstTimeSeen,
   getCustomer,
@@ -31,7 +31,7 @@ import {
  * Flow: welcome → menu (WhatsApp catalog, or category/dish lists when no
  * catalog is connected) → cart → delivery address (typed, or a location pin
  * plus door number) → summary → Cash on delivery → order created through the
- * database (prices and stock re-checked there) and confirmed.
+ * database (prices and stock re-checked there) as pending, for the restaurant to confirm.
  *
  * Conversation state lives in wa_customers, so restarts lose nothing.
  * Payment is COD only for now; online payment slots in at `payButtons()` and
@@ -215,6 +215,41 @@ export function parseCodes(text: string): [number, number][] | null {
   });
 }
 
+/* ---------- Keywords ---------- */
+
+type Keyword = "order" | "menu" | "status" | "help" | "hi" | "cart" | "checkout" | "cancel";
+
+/** Lower-case, emoji and punctuation removed, spaces collapsed: "View Menu 📋!" → "view menu". */
+export function normalize(text: string) {
+  return text
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+// [keyword, whole-message match, looser "starts with" match]
+const KEYWORDS: [Keyword, RegExp, RegExp | null][] = [
+  ["order", /^(order|order now|shop|link|new link|send link|get link)$/, null],
+  ["menu", /^(menu|view menu|categories|category|more categories|all categories)$/, /^(view )?menu\b/],
+  ["status", /^(status|track|track order|my orders?|orders|where is my order)$/, /^(status|track|my orders?|where.*order)/],
+  ["help", /^(help|agent|support|call me|human|staff)$/, /^(help|agent|human|support|staff|call me|talk to)\b/],
+  ["hi", /^(hi+|hello|hey+|hai|vanakkam|start)$/, /^(hi+|hello|hey+|hai|vanakkam|start|good (morning|afternoon|evening|night))\b/],
+  ["cart", /^(cart|my cart|basket)$/, null],
+  ["checkout", /^checkout$/, null],
+  ["cancel", /^(cancel|stop|clear|reset)$/, null],
+];
+
+/** Which keyword a message (or a tapped button's title) means. `strict`: the whole message must be the keyword. */
+export function keywordOf(text: string, strict = false): Keyword | null {
+  const t = normalize(text);
+  if (!t) return null;
+  for (const [k, exact, loose] of KEYWORDS) if (exact.test(t) || (!strict && loose?.test(t))) return k;
+  return null;
+}
+
+const WELCOME_GAP = 30 * 60_000; // a second "hi" within this gets a short reminder
+
 class Chat {
   private dishesCache: OrderableDish[] | null = null;
   constructor(private c: Customer) {}
@@ -238,6 +273,7 @@ class Chat {
     if (patch.savedAddress !== undefined) this.c.savedAddress = patch.savedAddress;
     if (patch.savedLocation !== undefined) this.c.savedLocation = patch.savedLocation;
     if (patch.needsHuman !== undefined) this.c.needsHuman = patch.needsHuman;
+    if (patch.lastWelcomeAt !== undefined) this.c.lastWelcomeAt = patch.lastWelcomeAt;
   }
 
   /* ----- sending (every outgoing message is logged) ----- */
@@ -263,44 +299,66 @@ class Chat {
     switch (m.type) {
       case "text":
         return this.onText((m.text?.body ?? "").trim());
-      case "interactive":
-        return this.onAction(m.interactive?.button_reply?.id ?? m.interactive?.list_reply?.id ?? "");
+      case "interactive": {
+        const reply = m.interactive?.button_reply ?? m.interactive?.list_reply;
+        return this.onAction(reply?.id ?? "", reply?.title ?? "");
+      }
       case "button":
-        return this.onAction(m.button?.payload ?? "");
+        return this.onAction(m.button?.payload ?? "", m.button?.text ?? "");
       case "order":
         return this.onCatalogCart(m.order?.product_items ?? []);
       case "location":
         return this.onLocation(m.location!);
       default:
         if (this.c.needsHuman) return; // a person is handling this chat
-        return this.say("I can read text messages and button taps. Type *menu* to see what's cooking, or *help* to reach our team.");
+        return this.welcome(); // photos, stickers, voice notes…
     }
   }
 
   private async onText(text: string) {
-    const t = text.toLowerCase();
     // "Order on WhatsApp" links from the website end with [dish-id].
     const sku = text.match(/\[([a-z0-9-]{1,60})\]\s*$/)?.[1];
     if (sku) return this.showDish(sku);
 
-    if (/^(menu|order|food)\b/.test(t)) return this.showMenu();
-    if (/^(hi+|hello|hey|hai|start|vanakkam|good (morning|evening|night))\b/.test(t)) return this.welcome();
-    if (/^(cart|my cart|basket)$/.test(t)) return this.showCart();
-    if (/^checkout$/.test(t)) return this.checkout();
-    if (/^(status|track|my orders?|orders?|where.*order)/.test(t)) return this.showOrders();
-    if (/\b(delete|erase|remove) (my|all my) (data|details|info|information)\b/.test(t)) return this.deletionRequest();
-    if (/^(help|agent|human|support|staff|call me|talk to)/.test(t)) return this.help();
-    if (/^(cancel|stop|clear|reset)$/.test(t)) return this.clearCart();
+    // Typing the address or choosing how to pay: only a message that is nothing
+    // but a keyword ("cancel", "help", "menu"…) is a command.
+    if (this.c.state === "awaiting_address" || this.c.state === "confirming") {
+      const k = keywordOf(text, true);
+      if (k) return this.onKeyword(k);
+      return this.c.state === "awaiting_address" ? this.onAddressText(text) : this.showSummary();
+    }
 
-    if (this.c.state === "awaiting_address") return this.onAddressText(text);
+    if (/\b(delete|erase|remove) (my|all my) (data|details|info|information)\b/i.test(text)) return this.deletionRequest();
+    const k = keywordOf(text);
+    if (k) return this.onKeyword(k);
     const codes = parseCodes(text);
     if (codes) return this.addByNumbers(codes);
     if (this.c.needsHuman) return; // let staff reply
-
-    return this.welcome("Sorry, I didn't catch that. 🙂");
+    return this.welcome();
   }
 
-  private async onAction(id: string) {
+  private onKeyword(k: Keyword) {
+    switch (k) {
+      case "order":
+        return this.welcome(true);
+      case "menu":
+        return this.showMenu();
+      case "status":
+        return this.showOrders();
+      case "help":
+        return this.help();
+      case "hi":
+        return this.welcome();
+      case "cart":
+        return this.showCart();
+      case "checkout":
+        return this.checkout();
+      case "cancel":
+        return this.clearCart();
+    }
+  }
+
+  private async onAction(id: string, title = "") {
     const [kind, a, b] = id.split(":");
     switch (kind) {
       case "menu":
@@ -334,71 +392,47 @@ class Chat {
         return this.placeOrder("online");
       case "cancel":
         return this.cancelCheckout();
-      default:
-        return this.welcome();
+      default: {
+        // Unknown id (e.g. an old template button): go by the button's title.
+        const k = keywordOf(title);
+        return k ? this.onKeyword(k) : this.welcome();
+      }
     }
   }
 
   /* ----- screens ----- */
 
-  async welcome(prefix?: string) {
+  /**
+   * The one welcome message: logo, greeting and the "🛍️ Order Now" button
+   * opening the mini shop. Within 30 minutes of the last one, a greeting or
+   * unknown text gets a one-line reminder instead, unless `force` ("order").
+   */
+  async welcome(force = false) {
     const cfg = waConfig();
-    const hasCart = Object.keys(this.cart).length > 0;
-    const hi = this.c.name ? `Hi ${this.c.name.split(" ")[0]}! ` : "Hi! ";
-    const text = [
-      prefix,
-      `${hi}Welcome to *${cfg.businessName}* 🌙`,
-      `Kothu parottas, dosas and Chettinad curries, ${site.hours.label}. Delivery with cash on delivery.`,
-      "Tip: you can add several dishes at once by typing their numbers from the menu, like *12x2, 15*.",
-    ]
-      .filter(Boolean)
-      .join("\n\n");
-    await this.buttons(text, [
-      { id: "menu", title: "View menu" },
-      hasCart ? { id: "cart", title: "My cart" } : { id: "orders", title: "My orders" },
-      { id: "help", title: "Help" },
-    ]);
-    await this.sendShopLink();
-  }
-
-  /** "🛍️ Order Now" button opening the mini shop with a fresh one-time link. */
-  private async sendShopLink() {
+    const last = this.c.lastWelcomeAt ? new Date(this.c.lastWelcomeAt).getTime() : 0;
+    if (!force && Date.now() - last < WELCOME_GAP) {
+      return this.say("Tap 🛍️ Order Now above, or reply MENU to order in chat.");
+    }
     let token: string;
     try {
-      token = await issueLink(this.c.id);
+      ({ token } = await currentOrNewLink(this.c.id));
     } catch (e) {
       console.error("[whatsapp] shop link failed:", e instanceof Error ? e.message : e);
-      return; // the chat menu still works
+      return this.showMenu(); // the chat menu still works
     }
-    const url = `${waConfig().siteUrl}/m/${token}`;
-    await this.out(
-      "shop_link",
-      "[shop link]",
-      wa.sendCtaUrl(
-        this.to,
-        "🛍️ Prefer tapping through a menu? Open our quick-order page: pick several dishes, then check out in one go.",
-        "🛍️ Order Now",
-        url,
-        `Link valid for ${LINK_HOURS} hours`,
-      ),
+    const first = this.c.name?.trim().split(/\s+/)[0];
+    const text = `${first ? `Hi ${first}! 👋` : "Hi there! 👋"} Welcome to *${cfg.businessName}* 🚂\n\nTap *Order Now* to see our full menu, pick your dishes and check out in one go.`;
+    const r = await this.out(
+      "welcome",
+      `${text}\n[🛍️ Order Now]`,
+      wa.sendCtaUrl(this.to, text, "🛍️ Order Now", `${cfg.siteUrl}/m/${token}`, "Reply MENU to order in chat · HELP for support", `${cfg.siteUrl}/images/logo-whatsapp.png`),
     );
+    if (r.ok) await this.save({ lastWelcomeAt: new Date().toISOString() });
   }
 
+  /** "menu": the category list, to order inside the chat. */
   private async showMenu() {
-    const cfg = waConfig();
-    await this.sendShopLink();
-    if (catalogUsable()) {
-      const dishes = await this.dishes();
-      const thumb = cfg.thumbnailSku || dishes.find((d) => d.featured)?.id || dishes[0]?.id || "";
-      const r = await this.out(
-        "catalog",
-        "[catalog]",
-        wa.sendCatalog(this.to, "Browse our menu, add dishes to your cart and tap *Send* to order. 🛒", thumb),
-      );
-      if (r.ok) return;
-      catalogFailed();
-    }
-    return this.showCategories(0); // no catalog connected (or it failed): use lists
+    return this.showCategories(0);
   }
 
   private async showCategories(page: number) {
@@ -591,7 +625,9 @@ class Chat {
 
   private async onLocation(loc: NonNullable<InboundMessage["location"]>) {
     if (this.c.state !== "awaiting_address") {
-      if (!Object.keys(this.cart).length) return this.welcome("Thanks for the location! Add some dishes first. 🙂");
+      if (!Object.keys(this.cart).length) {
+        return this.buttons("Thanks for the location! Add some dishes first. 🙂", [{ id: "menu", title: "View menu" }]);
+      }
       await this.save({ state: "awaiting_address" });
     }
     const location = { latitude: loc.latitude, longitude: loc.longitude, name: loc.name, address: loc.address };
@@ -741,9 +777,10 @@ export async function notifyOrderStatus(order: StoredOrder) {
   if (order.source === "website" || !order.customerId || !ORDER_STATUSES.includes(order.status)) return;
   const customer = await getCustomer(order.customerId);
   if (!customer) return;
+  // Confirmed by the restaurant: the full confirmation with the bill and buttons.
+  if (order.status === "confirmed") return sendConfirmation(customer, order);
   const n = order.number;
   const text: Partial<Record<OrderStatus, string>> = {
-    confirmed: `✅ Your order *${n}* is confirmed and being prepared.`,
     shipped: `🛵 Your order *${n}* is on the way!${order.trackingUrl ? `\nTrack it here: ${order.trackingUrl}` : ""}${order.paymentStatus === "paid" ? "" : `\nPlease keep ${rupees(order.total)} ready in cash.`}`,
     delivered: `🎉 Order *${n}* delivered. Enjoy your meal, and thank you for ordering from ${waConfig().businessName}!`,
     cancelled: `❌ Your order *${n}* has been cancelled. If this is unexpected, reply *help* or call ${site.phone}.`,
