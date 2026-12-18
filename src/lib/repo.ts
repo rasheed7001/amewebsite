@@ -150,6 +150,7 @@ export async function deleteBanner(id: number) {
 
 /* ---------- Orders ---------- */
 
+export type OrderSource = "website" | "whatsapp" | "web_whatsapp";
 export type OrderStatus = "pending" | "confirmed" | "shipped" | "delivered" | "cancelled";
 export const ORDER_STATUSES: OrderStatus[] = ["pending", "confirmed", "shipped", "delivered", "cancelled"];
 
@@ -165,7 +166,7 @@ export interface StoredOrder {
   id: number;
   number: string;
   createdAt: string;
-  source: "website" | "whatsapp";
+  source: OrderSource;
   status: OrderStatus;
   name: string;
   phone: string;
@@ -210,7 +211,7 @@ export const toOrder = (r: Row): StoredOrder => ({
 });
 
 export interface CreateOrderInput {
-  source: "website" | "whatsapp";
+  source: OrderSource;
   name: string;
   phone: string;
   mode: string;
@@ -285,6 +286,14 @@ export async function getOrders(opts: { status?: string; source?: string; limit?
   if (opts.status) q = q.eq("status", opts.status);
   if (opts.source) q = q.eq("source", opts.source);
   return (must(await q, "Loading orders") as Row[]).map(toOrder);
+}
+
+export async function getOrderByPaymentLink(linkId: string): Promise<StoredOrder | null> {
+  const row = must(
+    await sb().from("orders").select("*, order_items(*)").eq("business_id", BUSINESS_ID()).eq("payment_link_id", linkId).maybeSingle(),
+    "Loading order",
+  );
+  return row ? toOrder(row as Row) : null;
 }
 
 /** Latest orders placed by one WhatsApp customer. */

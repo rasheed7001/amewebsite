@@ -75,7 +75,7 @@ export async function getAnalytics(days: RangeDays) {
     devices: r.devices.map((d) => ({ label: d.label.charAt(0).toUpperCase() + d.label.slice(1), value: d.value })),
     pages: r.pages,
     bySource: r.bySource.map((s) => ({
-      label: s.label === "whatsapp" ? "WhatsApp" : "Website",
+      label: s.label === "whatsapp" ? "WhatsApp chat" : s.label === "web_whatsapp" ? "WhatsApp mini shop" : "Website",
       value: s.orders,
       note: `₹${Number(s.revenue).toLocaleString("en-IN")}`,
     })),

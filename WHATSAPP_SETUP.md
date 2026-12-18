@@ -2,7 +2,7 @@
 
 Customers chat with the restaurant's WhatsApp number to browse the menu, build a cart, give a delivery address and order with **cash on delivery**. Orders land in **Admin → Orders** (channel "WhatsApp") and chats in **Admin → WhatsApp**.
 
-Online payment (Razorpay) is not switched on yet; the bot is built so it can be added later.
+Online payment (Razorpay) is built but switched off: it turns on only when all three `RAZORPAY_*` variables are set. Until then everything is cash on delivery.
 
 ## How it works
 
@@ -25,6 +25,10 @@ Conversation:
 5. Summary → **Confirm · Cash** → order created and confirmed (stock reduced), and the customer gets the order number.
 6. **status** shows their last 3 orders. **help** flags the chat for staff, and the bot goes quiet until staff click *Mark handled*.
 7. When staff change an order's status in Admin → Orders, the customer is told on WhatsApp: confirmed, on the way (with tracking link), delivered or cancelled.
+
+**Mini shop.** With the welcome message and the menu, the bot also sends a **🛍️ Order Now** button that opens `https://ame.nextaiq.in/m/<token>`: a phone ordering page with categories, search, a cart and checkout. The link is personal, works for 2 hours and places one order (table `wa_links`, which stores only a hash of the token; migration `0003_mini_shop.sql`). Shop orders appear in Admin → Orders as "WhatsApp mini shop" and get the same WhatsApp confirmation and status messages. An old or used link shows "Link expired" with a WhatsApp button.
+
+**Turning on online payment later:** set `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` and `RAZORPAY_WEBHOOK_SECRET` in hPanel, and in the Razorpay dashboard add the webhook `https://ame.nextaiq.in/api/payments/razorpay/webhook` with the same secret and the events `payment_link.paid`, `payment_link.expired`, `payment_link.cancelled`.
 
 Words the bot understands: *hi, menu, cart, checkout, status, help, cancel*.
 The website link `/order/<dish-id>` opens WhatsApp with that dish ready to add.

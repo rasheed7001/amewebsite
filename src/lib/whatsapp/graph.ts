@@ -131,6 +131,18 @@ export const sendProductList = (
     },
   });
 
+/** A message with one button that opens a web link (e.g. the mini shop or a payment page). */
+export const sendCtaUrl = (to: string, text: string, buttonText: string, url: string, footer?: string) =>
+  send(to, {
+    type: "interactive",
+    interactive: {
+      type: "cta_url",
+      body: { text: clip(text, 1024) },
+      ...(footer ? { footer: { text: clip(footer, 60) } } : {}),
+      action: { name: "cta_url", parameters: { display_text: clip(buttonText, 20), url } },
+    },
+  });
+
 /** Asks the customer to share a location pin. */
 export const sendLocationRequest = (to: string, text: string) =>
   send(to, {

@@ -296,10 +296,10 @@ export async function updateOrderAction(_prev: ActionState, form: FormData): Pro
       ...(paid && order.paymentStatus !== "paid" ? { payment_status: "paid" } : {}),
     });
     // Tell WhatsApp customers when their order moves on.
-    if (updated && updated.source === "whatsapp" && updated.status !== order.status) {
+    if (updated && updated.source !== "website" && updated.status !== order.status) {
       after(() => notifyOrderStatus(updated).catch((e) => console.error("[whatsapp] status message failed:", e)));
     }
-    return `Order ${order.number} saved${updated?.source === "whatsapp" && updated.status !== order.status ? "; customer notified on WhatsApp" : ""}.`;
+    return `Order ${order.number} saved${updated && updated.source !== "website" && updated.status !== order.status ? "; customer notified on WhatsApp" : ""}.`;
   });
 }
 

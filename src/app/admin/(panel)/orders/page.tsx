@@ -11,6 +11,8 @@ export const metadata: Metadata = { title: "Orders" };
 const fmtTime = (iso: string) =>
   new Date(iso).toLocaleString("en-IN", { timeZone: "Asia/Kolkata", day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
 
+const SOURCE_LABEL: Record<string, string> = { website: "Website", whatsapp: "WhatsApp chat", web_whatsapp: "WhatsApp mini shop" };
+
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
 /** Items come from order_items; orders imported from the old site keep them in details.lines. */
@@ -31,7 +33,7 @@ function filterHref(status: string, source: string) {
 export default async function OrdersAdminPage({ searchParams }: { searchParams: Promise<Record<string, string | undefined>> }) {
   const sp = await searchParams;
   const status = ORDER_STATUSES.includes(sp.status as never) ? (sp.status as string) : "";
-  const source = sp.source === "website" || sp.source === "whatsapp" ? sp.source : "";
+  const source = ["website", "whatsapp", "web_whatsapp"].includes(sp.source ?? "") ? (sp.source as string) : "";
   const orders = await getOrders({ status: status || undefined, source: source || undefined, limit: 200 });
 
   return (
@@ -52,9 +54,9 @@ export default async function OrdersAdminPage({ searchParams }: { searchParams: 
           ))}
         </div>
         <div className={styles.pills} style={{ marginBottom: 16 }}>
-          {["", "website", "whatsapp"].map((s) => (
+          {["", "website", "whatsapp", "web_whatsapp"].map((s) => (
             <Link key={s || "all"} href={filterHref(status, s)} className={`${styles.pill} ${s === source ? styles.pillAccent : ""}`}>
-              {s === "" ? "All channels" : s === "website" ? "Website" : "WhatsApp"}
+              {s === "" ? "All channels" : SOURCE_LABEL[s]}
             </Link>
           ))}
         </div>
@@ -76,7 +78,7 @@ export default async function OrdersAdminPage({ searchParams }: { searchParams: 
                         {o.number} · {o.name || o.phone}
                       </span>
                       <span className={styles.itemMeta}>
-                        {fmtTime(o.createdAt)} · {o.source === "whatsapp" ? "WhatsApp" : "Website"} ·{" "}
+                        {fmtTime(o.createdAt)} · {SOURCE_LABEL[o.source]} ·{" "}
                         {MODES.find((m) => m.id === o.mode)?.label ?? cap(o.mode)}
                       </span>
                     </div>

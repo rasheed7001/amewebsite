@@ -3,19 +3,17 @@ import { DIET, type Category, type OrderableDish } from "../menu";
 import { GST_RATE, MAX_QTY } from "../order";
 import {
   ORDER_STATUSES,
-  confirmOrder,
-  createOrder,
   getCategories,
   getCustomerOrders,
   getOrderableDishes,
-  updateOrder,
   type OrderStatus,
   type StoredOrder,
 } from "../repo";
 import { site } from "../site";
-import { syncCatalogQuietly } from "./catalog";
 import { waConfig } from "./config";
 import * as wa from "./graph";
+import { LINK_HOURS, issueLink } from "./links";
+import { paymentOptions, placeCustomerOrder, type Payment } from "./orders";
 import {
   firstTimeSeen,
   getCustomer,
@@ -332,6 +330,8 @@ class Chat {
         return this.askAddress();
       case "pay_cod":
         return this.placeOrder("cod");
+      case "pay_online":
+        return this.placeOrder("online");
       case "cancel":
         return this.cancelCheckout();
       default:
@@ -353,15 +353,40 @@ class Chat {
     ]
       .filter(Boolean)
       .join("\n\n");
-    return this.buttons(text, [
+    await this.buttons(text, [
       { id: "menu", title: "View menu" },
       hasCart ? { id: "cart", title: "My cart" } : { id: "orders", title: "My orders" },
       { id: "help", title: "Help" },
     ]);
+    await this.sendShopLink();
+  }
+
+  /** "🛍️ Order Now" button opening the mini shop with a fresh one-time link. */
+  private async sendShopLink() {
+    let token: string;
+    try {
+      token = await issueLink(this.c.id);
+    } catch (e) {
+      console.error("[whatsapp] shop link failed:", e instanceof Error ? e.message : e);
+      return; // the chat menu still works
+    }
+    const url = `${waConfig().siteUrl}/m/${token}`;
+    await this.out(
+      "shop_link",
+      "[shop link]",
+      wa.sendCtaUrl(
+        this.to,
+        "🛍️ Prefer tapping through a menu? Open our quick-order page: pick several dishes, then check out in one go.",
+        "🛍️ Order Now",
+        url,
+        `Link valid for ${LINK_HOURS} hours`,
+      ),
+    );
   }
 
   private async showMenu() {
     const cfg = waConfig();
+    await this.sendShopLink();
     if (catalogUsable()) {
       const dishes = await this.dishes();
       const thumb = cfg.thumbnailSku || dishes.find((d) => d.featured)?.id || dishes[0]?.id || "";
@@ -600,19 +625,21 @@ class Chat {
   }
 
   private payButtons(): wa.Button[] {
-    const cfg = waConfig();
+    const opts = paymentOptions();
     const b: wa.Button[] = [];
-    if (cfg.enableCod) b.push({ id: "pay_cod", title: "Confirm · Cash" });
-    // Online payment (Razorpay) will add { id: "pay_online", title: "Pay online" } here.
-    b.push({ id: "addr_new", title: "Change address" }, { id: "cancel", title: "Cancel" });
-    return b;
+    if (opts.online) b.push({ id: "pay_online", title: "Pay online" });
+    if (opts.cod) b.push({ id: "pay_cod", title: opts.online ? "Cash on delivery" : "Confirm · Cash" });
+    if (b.length < 2) b.push({ id: "addr_new", title: "Change address" });
+    b.push({ id: "cancel", title: "Cancel" });
+    return b.slice(0, 3);
   }
 
   private async showSummary() {
     const p = price(this.cart, await this.dishes());
     if (!p.lines.length) return this.showCart();
-    if (!waConfig().enableCod) {
-      return this.say(`Online payment is coming soon. For now, please call us on ${site.phone} to place this order.`);
+    const opts = paymentOptions();
+    if (!opts.cod && !opts.online) {
+      return this.say(`Ordering is paused right now. Please call us on ${site.phone} to place this order.`);
     }
     const text = [
       "*Please confirm your order*",
@@ -620,7 +647,7 @@ class Chat {
       billText(p),
       "",
       `📍 ${this.data.address}`,
-      "💵 Pay cash on delivery",
+      opts.online && opts.cod ? "Pay online now, or cash on delivery:" : opts.online ? "💳 Pay online to confirm" : "💵 Pay cash on delivery",
     ].join("\n");
     return this.buttons(text, this.payButtons());
   }
@@ -633,7 +660,7 @@ class Chat {
     ]);
   }
 
-  private async placeOrder(payment: "cod") {
+  private async placeOrder(payment: Payment) {
     if (this.c.state !== "confirming" || !this.data.address) {
       // Already placed (double tap) or the summary is stale.
       if (!Object.keys(this.cart).length) return this.showOrders();
@@ -648,55 +675,26 @@ class Chat {
       return this.showCart("Some dishes just sold out, so I've updated your cart. Please check it and tap Checkout again.");
     }
 
-    const cfg = waConfig();
     // Lock the conversation first so a second tap can't place a duplicate.
     await this.save({ state: "idle" });
-    const { order, skipped } = await createOrder({
+    const r = await placeCustomerOrder({
+      customer: this.c,
       source: "whatsapp",
-      name: this.c.name || "WhatsApp customer",
-      phone: `+${this.c.waId}`,
-      mode: "delivery",
-      payment,
-      address: this.data.address,
-      details: { location: this.data.location ?? null },
-      customerId: this.c.id,
-      phoneNumberId: this.c.phoneNumberId,
-      deliveryCharge: cfg.deliveryCharge,
-      taxRate: GST_RATE,
       items: p.lines.map((l) => ({ dish_id: l.dish.id, qty: l.qty })),
+      address: this.data.address,
+      location: this.data.location ?? null,
+      payment,
     });
-
-    if (!order || skipped.length) {
-      if (order) await updateOrder(order.id, { status: "cancelled" }); // partial: never charge a different total
-      await this.save({ state: "idle" });
-      const names = skipped.map((s) => `${s.name} (${s.reason})`).join(", ");
+    if (r.ok) return; // confirmation or payment link already sent
+    if (r.reason === "changed") {
+      const names = r.skipped.map((s) => `${s.name} (${s.reason})`).join(", ");
       return this.buttons(`Sorry, some dishes changed just now: ${names}. Please check your cart and try again.`, [
         { id: "cart", title: "My cart" },
         { id: "menu", title: "View menu" },
       ]);
     }
-
-    // COD orders are confirmed straight away (reduces stock once).
-    const confirmed = (await confirmOrder(order.id)) ?? order;
-    const counted = p.lines.filter((l) => l.dish.stock !== null).map((l) => l.dish.id);
-    if (counted.length) void syncCatalogQuietly({ ids: counted }); // stock went down
-    await this.save({ state: "idle", data: { cart: {} } });
-    return this.buttons(
-      [
-        `✅ *Order ${confirmed.number} confirmed!*`,
-        "",
-        billText(p),
-        "",
-        `📍 ${confirmed.address}`,
-        `💵 Please keep ${rupees(confirmed.total)} ready in cash.`,
-        "",
-        "We're cooking it now and will message you when it's on the way. 🛵",
-      ].join("\n"),
-      [
-        { id: "orders", title: "Track order" },
-        { id: "menu", title: "Order more" },
-      ],
-    );
+    await this.save({ state: "confirming" }); // let them pick another way to pay
+    return this.buttons(r.message, this.payButtons());
   }
 
   /* ----- orders & help ----- */
@@ -740,13 +738,13 @@ class Chat {
 
 /** Tells a WhatsApp customer their order status changed. */
 export async function notifyOrderStatus(order: StoredOrder) {
-  if (order.source !== "whatsapp" || !order.customerId || !ORDER_STATUSES.includes(order.status)) return;
+  if (order.source === "website" || !order.customerId || !ORDER_STATUSES.includes(order.status)) return;
   const customer = await getCustomer(order.customerId);
   if (!customer) return;
   const n = order.number;
   const text: Partial<Record<OrderStatus, string>> = {
     confirmed: `✅ Your order *${n}* is confirmed and being prepared.`,
-    shipped: `🛵 Your order *${n}* is on the way!${order.trackingUrl ? `\nTrack it here: ${order.trackingUrl}` : ""}\nPlease keep ${rupees(order.total)} ready in cash.`,
+    shipped: `🛵 Your order *${n}* is on the way!${order.trackingUrl ? `\nTrack it here: ${order.trackingUrl}` : ""}${order.paymentStatus === "paid" ? "" : `\nPlease keep ${rupees(order.total)} ready in cash.`}`,
     delivered: `🎉 Order *${n}* delivered. Enjoy your meal, and thank you for ordering from ${waConfig().businessName}!`,
     cancelled: `❌ Your order *${n}* has been cancelled. If this is unexpected, reply *help* or call ${site.phone}.`,
   };

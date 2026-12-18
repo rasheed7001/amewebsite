@@ -24,6 +24,9 @@ const VERIFY = randomBytes(8).toString("hex");
 const ADMIN_KEY = randomBytes(16).toString("hex");
 const CUSTOMER = "919800000001";
 const RUN = randomBytes(3).toString("hex");
+const RZP_KEY = "rzp_test_" + randomBytes(6).toString("hex");
+const RZP_SECRET = randomBytes(12).toString("hex");
+const RZP_WEBHOOK = randomBytes(12).toString("hex");
 
 if (!process.env.SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
   console.error("Run with --env-file=.env.local (needs SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY).");
@@ -35,15 +38,24 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /* ---------- mock Graph API ---------- */
 const sent = []; // { path, body }
 let outId = 0;
-let catalogBroken = false; // simulate "catalog not connected to this number"
+let catalogBroken = false;
+const rzp = []; // payment link requests
+let linkN = 0; // simulate "catalog not connected to this number"
 const mock = createServer((req, res) => {
   let data = "";
   req.on("data", (c) => (data += c));
   req.on("end", () => {
     const body = data ? JSON.parse(data) : {};
+    res.setHeader("Content-Type", "application/json");
+    if (req.url === "/v1/payment_links") {
+      const auth = req.headers.authorization === "Basic " + Buffer.from(`${RZP_KEY}:${RZP_SECRET}`).toString("base64");
+      const n = ++linkN;
+      rzp.push({ body, auth });
+      if (!auth) return res.writeHead(401).end(JSON.stringify({ error: { description: "auth failed" } }));
+      return res.end(JSON.stringify({ id: `plink_test${RUN}${n}`, short_url: `https://rzp.io/i/test${n}`, status: "created" }));
+    }
     const ok = req.headers.authorization === "Bearer test-token";
     sent.push({ path: req.url, body, ok });
-    res.setHeader("Content-Type", "application/json");
     if (!ok) return res.writeHead(401).end(JSON.stringify({ error: { message: "bad token", code: 190 } }));
     if (req.url.endsWith("/items_batch")) return res.end(JSON.stringify({ handles: ["handle-1"] }));
     if (catalogBroken && ["catalog_message", "product_list"].includes(body.interactive?.type)) {
@@ -93,6 +105,11 @@ try {
       DELIVERY_CHARGE: "30",
       ENABLE_COD: "true",
       ADMIN_KEY,
+      SITE_URL: "http://127.0.0.1:3200",
+      RAZORPAY_KEY_ID: RZP_KEY,
+      RAZORPAY_KEY_SECRET: RZP_SECRET,
+      RAZORPAY_WEBHOOK_SECRET: RZP_WEBHOOK,
+      RAZORPAY_API_BASE: `http://127.0.0.1:${MOCK_PORT}`,
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -153,14 +170,15 @@ try {
   check("missing signature is refused (401)", r.status === 401);
 
   console.log("Conversation");
-  let out = await text("hi");
+  let out = await say({ type: "text", text: { body: "hi" } }, { expect: 2 });
   check("greeting gets the welcome buttons", buttonIds(out[0]).join() === "menu,orders,help", JSON.stringify(out[0]));
   check("welcome uses the customer's name", textOf(out[0]).includes("Hi Test!"));
   check("bot marks the message read", sent.some((s) => s.body.status === "read"));
   check("Graph calls use the bearer token", sent.every((s) => s.ok));
+  check("welcome also sends the 🛍️ Order Now shop link", out[1]?.interactive?.type === "cta_url" && out[1].interactive.action.parameters.display_text === "🛍️ Order Now" && /\/m\/[A-Za-z0-9_-]{20,}$/.test(out[1].interactive.action.parameters.url), JSON.stringify(out[1])?.slice(0, 200));
 
-  out = await tap("menu", "View menu");
-  check("with a catalog, menu opens the WhatsApp catalog", out[0]?.interactive?.type === "catalog_message");
+  out = await say({ type: "interactive", interactive: { type: "button_reply", button_reply: { id: "menu", title: "View menu" } } }, { expect: 2 });
+  check("menu sends the shop link and keeps the menu", out[0]?.interactive?.type === "cta_url" && out[1]?.interactive?.type === "catalog_message");
 
   out = await pick("cats:0");
   const cats = rowIds(out[0]);
@@ -210,7 +228,7 @@ try {
   out = await say({ type: "location", location: { latitude: 13.03, longitude: 80.25, name: "Test Towers", address: "TTK Road, Alwarpet" } });
   check("location pin asks for door number", textOf(out[0]).includes("door / flat number"));
   out = await text("Flat 4B, near the park");
-  check("summary shows address and COD button", textOf(out[0]).includes("Flat 4B, near the park, Test Towers, TTK Road, Alwarpet") && buttonIds(out[0])[0] === "pay_cod", textOf(out[0]));
+  check("summary shows address and COD button", textOf(out[0]).includes("Flat 4B, near the park, Test Towers, TTK Road, Alwarpet") && buttonIds(out[0]).join() === "pay_online,pay_cod,cancel", textOf(out[0]) + buttonIds(out[0]).join());
 
   out = await tap("pay_cod", "Confirm · Cash");
   const confirmText = textOf(out[0]);
@@ -263,6 +281,127 @@ try {
   check("customer name and address saved", cust?.name === "Test Customer" && cust?.saved_address?.startsWith("Flat 4B"));
   const { count: logged } = await sb.from("wa_messages").select("*", { count: "exact", head: true }).eq("customer_id", cust?.id);
   check("conversation is logged both ways", (logged ?? 0) > 20, String(logged));
+
+
+  console.log("Mini shop (/m/<token>)");
+  const shopLink = async () => {
+    const o = await say({ type: "text", text: { body: "menu" } }, { expect: 2 });
+    const url = o.find((m) => m?.interactive?.type === "cta_url")?.interactive.action.parameters.url ?? "";
+    return url.split("/m/")[1] ?? "";
+  };
+  await text("menu"); // drain: the 'help' state from earlier is fine; keywords still work
+  let token = await shopLink();
+  check("menu gives a fresh one-time shop token", token.length >= 20);
+  let page = await (await fetch(`${APP}/m/${token}`)).text();
+  check("shop page lists dishes, categories and the saved address", page.includes("Idly (1 Pc)") && page.includes("Chicken Kothu Parotta") && page.includes("Flat 4B"), page.slice(0, 200));
+  check("shop page is not indexed", page.includes('content="noindex'));
+  page = await (await fetch(`${APP}/m/AAAAAAAAAAAAAAAAAAAAAAAAAAAA`)).text();
+  check("unknown token → 'Link expired' with a wa.me button", page.includes("Link expired, message us on WhatsApp for a new one.") && page.includes("https://wa.me/919800000000"));
+
+  const order = (body, t = token) => fetch(`${APP}/api/m/${t}/order`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  r = await order({ cart: {}, address: { saved: true }, payment: "cod" });
+  check("empty cart refused (400)", r.status === 400);
+  r = await order({ cart: { "idly-1-pc": 1 }, address: { text: "x" }, payment: "cod" });
+  check("too-short address refused (400)", r.status === 400);
+  r = await order({ cart: { "idly-1-pc": 999 }, address: { saved: true }, payment: "cod" });
+  check("silly quantity refused (400)", r.status === 400);
+  r = await order({ cart: { "idly-1-pc": 1 }, address: { saved: true }, payment: "bitcoin" });
+  check("unknown payment refused (400)", r.status === 400);
+  await sb.from("dishes").update({ stock: 1 }).eq("business_id", BIZ).eq("id", "ghee-podi-idly");
+  r = await order({ cart: { "ghee-podi-idly": 2, "idly-1-pc": 1 }, address: { saved: true }, payment: "cod" });
+  let j = await r.json();
+  check("more than the stock → 409 naming the dish, nothing ordered", r.status === 409 && j.skipped?.[0]?.id === "ghee-podi-idly", JSON.stringify(j));
+  await sb.from("dishes").update({ stock: null }).eq("business_id", BIZ).eq("id", "ghee-podi-idly");
+  const before409 = (await sb.from("orders").select("id", { count: "exact", head: true }).eq("business_id", BIZ).eq("source", "web_whatsapp").neq("status", "cancelled")).count;
+  check("…and the failed attempt left no live order", before409 === 0);
+
+  let n0 = messages().length;
+  r = await order({ cart: { "idly-1-pc": 3, "ghee-podi-idly": 1, "not-a-dish": 1 }, address: { saved: true }, note: "extra chutney", payment: "cod" });
+  j = await r.json();
+  check("unknown dish id → 409 (never silently dropped)", r.status === 409, JSON.stringify(j));
+  r = await order({ cart: { "idly-1-pc": 3, "ghee-podi-idly": 1 }, address: { saved: true }, note: "extra chutney", payment: "cod" });
+  j = await r.json();
+  check("COD order placed from the shop", r.status === 200 && /^WT-\d{5}$/.test(j.orderNumber) && j.total === 288 && !j.payUrl, JSON.stringify(j));
+  for (let i = 0; i < 30 && !messages().slice(n0).some((m) => textOf(m.body).includes(j.orderNumber)); i++) await sleep(150);
+  check("WhatsApp confirmation sent for the shop order", messages().slice(n0).some((m) => textOf(m.body).includes(`Order ${j.orderNumber} confirmed!`) && textOf(m.body).includes("cash")));
+  let { data: so } = await sb.from("orders").select("*, order_items(*)").eq("business_id", BIZ).eq("number", j.orderNumber).single();
+  check("order saved: source web_whatsapp, confirmed, COD, 246 + 12 + 30 = 288", so.source === "web_whatsapp" && so.status === "confirmed" && so.payment === "cod" && so.subtotal === 246 && so.tax === 12 && so.delivery_charge === 30 && so.total === 288 && so.order_items.length === 2 && so.details.note === "extra chutney");
+  r = await order({ cart: { "idly-1-pc": 1 }, address: { saved: true }, payment: "cod" });
+  check("the same link can't order twice (410)", r.status === 410);
+  page = await (await fetch(`${APP}/m/${token}`)).text();
+  check("used link shows 'already used'", page.includes("already used"));
+  const expiredPage = await (await fetch(`${APP}/m/${token}x`)).text();
+  check("tampered token → expired page", expiredPage.includes("Link expired"));
+
+  console.log("Online payment (Razorpay)");
+  const signRzp = (obj) => { const raw = JSON.stringify(obj); return { raw, sig: createHmac("sha256", RZP_WEBHOOK).update(raw).digest("hex") }; };
+  const rzpHook = (obj, sig) => { const s = signRzp(obj); return fetch(`${APP}/api/payments/razorpay/webhook`, { method: "POST", headers: { "Content-Type": "application/json", "X-Razorpay-Signature": sig ?? s.sig }, body: s.raw }); };
+  token = await shopLink();
+  n0 = messages().length;
+  r = await order({ cart: { "chicken-kothu-parotta": 2 }, address: { text: "22 Beach Road, Besant Nagar, near the church" }, payment: "online" });
+  j = await r.json();
+  const link1 = rzp.at(-1);
+  check("online order returns the Razorpay link", r.status === 200 && j.payUrl?.startsWith("https://rzp.io/i/test"), JSON.stringify(j));
+  check("payment link: right amount in paise, our order number, callback, basic auth", link1?.auth && link1.body.amount === j.total * 100 && link1.body.reference_id === j.orderNumber && link1.body.callback_url === "http://127.0.0.1:3200/m/paid" && link1.body.notify.sms === false);
+  for (let i = 0; i < 30 && !messages().slice(n0).some((m) => m.body.interactive?.type === "cta_url"); i++) await sleep(150);
+  const payMsg = messages().slice(n0).find((m) => m.body.interactive?.type === "cta_url")?.body;
+  check("pay link also sent on WhatsApp as a 'Pay now' button", payMsg?.interactive.action.parameters.display_text === "Pay now" && payMsg.interactive.action.parameters.url === j.payUrl);
+  ({ data: so } = await sb.from("orders").select("*").eq("business_id", BIZ).eq("number", j.orderNumber).single());
+  check("order waits for payment (pending / pending)", so.status === "pending" && so.payment_status === "pending" && so.payment === "online" && so.payment_link_id);
+  const { data: cu } = await sb.from("wa_customers").select("saved_address").eq("business_id", BIZ).single();
+  check("new address remembered", cu.saved_address === "22 Beach Road, Besant Nagar, near the church");
+
+  const paidEvent = (linkId, amount) => ({ event: "payment_link.paid", payload: { payment_link: { entity: { id: linkId, status: "paid" } }, payment: { entity: { id: "pay_TEST1", amount, status: "captured" } } } });
+  r = await rzpHook(paidEvent(so.payment_link_id, so.total * 100), "00" + "ab".repeat(31));
+  check("Razorpay webhook with a bad signature → 401", r.status === 401);
+  await rzpHook(paidEvent(so.payment_link_id, 100));
+  let { data: so2 } = await sb.from("orders").select("status,payment_status").eq("id", so.id).single();
+  check("wrong amount does not confirm the order", so2.status === "pending" && so2.payment_status === "pending");
+  n0 = messages().length;
+  r = await rzpHook(paidEvent(so.payment_link_id, so.total * 100));
+  ({ data: so2 } = await sb.from("orders").select("status,payment_status,details").eq("id", so.id).single());
+  check("paid webhook → confirmed + paid", r.status === 200 && so2.status === "confirmed" && so2.payment_status === "paid" && so2.details.razorpay_payment_id === "pay_TEST1");
+  for (let i = 0; i < 30 && messages().length === n0; i++) await sleep(150);
+  check("paid → WhatsApp confirmation says paid online", messages().slice(n0).some((m) => textOf(m.body).includes(`Order ${j.orderNumber} confirmed!`) && textOf(m.body).includes("Paid online")));
+  n0 = messages().length;
+  await rzpHook(paidEvent(so.payment_link_id, so.total * 100));
+  await sleep(800);
+  check("a repeated webhook doesn't confirm or message twice", messages().length === n0);
+
+  token = await shopLink();
+  r = await order({ cart: { "idly-1-pc": 2 }, address: { saved: true }, payment: "online" });
+  j = await r.json();
+  ({ data: so } = await sb.from("orders").select("*").eq("business_id", BIZ).eq("number", j.orderNumber).single());
+  const cb = { razorpay_payment_id: "pay_TEST2", razorpay_payment_link_id: so.payment_link_id, razorpay_payment_link_reference_id: so.number, razorpay_payment_link_status: "paid" };
+  const badCb = new URLSearchParams({ ...cb, razorpay_signature: "ab".repeat(32) });
+  page = await (await fetch(`${APP}/m/paid?${badCb}`)).text();
+  ({ data: so2 } = await sb.from("orders").select("status").eq("id", so.id).single());
+  check("redirect with a forged signature confirms nothing", page.includes("Checking your payment") && so2.status === "pending");
+  const sig = createHmac("sha256", RZP_SECRET).update(`${cb.razorpay_payment_link_id}|${cb.razorpay_payment_link_reference_id}|paid|${cb.razorpay_payment_id}`).digest("hex");
+  page = await (await fetch(`${APP}/m/paid?${new URLSearchParams({ ...cb, razorpay_signature: sig })}`)).text();
+  ({ data: so2 } = await sb.from("orders").select("status,payment_status").eq("id", so.id).single());
+  check("signed redirect back from Razorpay confirms the order", page.includes(`Order ${so.number} confirmed`) && so2.status === "confirmed" && so2.payment_status === "paid");
+
+  token = await shopLink();
+  r = await order({ cart: { "idly-1-pc": 1 }, address: { saved: true }, payment: "online" });
+  j = await r.json();
+  ({ data: so } = await sb.from("orders").select("*").eq("business_id", BIZ).eq("number", j.orderNumber).single());
+  n0 = messages().length;
+  await rzpHook({ event: "payment_link.expired", payload: { payment_link: { entity: { id: so.payment_link_id, status: "expired" } } } });
+  ({ data: so2 } = await sb.from("orders").select("status,payment_status").eq("id", so.id).single());
+  for (let i = 0; i < 30 && messages().length === n0; i++) await sleep(150);
+  check("expired link → order cancelled and customer told", so2.status === "cancelled" && so2.payment_status === "failed" && messages().slice(n0).some((m) => textOf(m.body).includes("expired")));
+
+  console.log("Chat checkout with online payment");
+  await text("clear");
+  await tap(`add:mutton-kothu-parotta:1`, "Add 1");
+  await tap("checkout");
+  await tap("addr_saved");
+  const nRz = rzp.length;
+  out = await tap("pay_online", "Pay online");
+  check("chat 'Pay online' sends a Razorpay 'Pay now' link", rzp.length === nRz + 1 && out[0]?.interactive?.type === "cta_url" && out[0].interactive.action.parameters.url.startsWith("https://rzp.io/i/"));
+  const { count: chatPending } = await sb.from("orders").select("id", { count: "exact", head: true }).eq("business_id", BIZ).eq("source", "whatsapp").eq("payment_status", "pending");
+  check("chat online order waits for payment", chatPending === 1);
 
   console.log("Statuses, links, admin API");
   r = await post({ object: "whatsapp_business_account", entry: [{ changes: [{ field: "messages", value: { metadata: { phone_number_id: PHONE_ID }, statuses: [{ id: "wamid.OUT1", status: "delivered", recipient_id: CUSTOMER, timestamp: "1700000000" }] } }] }] });
